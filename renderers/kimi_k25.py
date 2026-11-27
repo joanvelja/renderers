@@ -45,7 +45,6 @@ from renderers.base import (
     resolve_thinking_retention,
     should_rerender_for_thinking_retention,
     trim_to_turn_close,
-    without_tool_calls,
 )
 from renderers.configs import KimiK25RendererConfig
 from renderers.parsing import (
@@ -997,13 +996,12 @@ class KimiK25Renderer:
         *,
         tools: list[ToolSpec] | None = None,  # noqa: ARG002 — section-JSON wire format quotes strings, schema not needed
         prompt_ids: list[int] | None = None,
-        tool_calls: bool = True,
     ) -> ParsedResponse:
         stop_ids: set[int] = {self._im_end}
         if self._endoftext is not None:
             stop_ids.add(self._endoftext)
 
-        parsed = _parse_kimi_k2_response(
+        return _parse_kimi_k2_response(
             self._tokenizer,
             token_ids,
             stop_ids=stop_ids,
@@ -1019,7 +1017,6 @@ class KimiK25Renderer:
             tool_call_argument_begin_id=self._tool_call_argument_begin,
             tool_call_end_id=self._tool_call_end,
         )
-        return parsed if tool_calls else without_tool_calls(parsed)
 
     def get_stop_token_ids(self) -> list[int]:
         stop = [self._im_end]

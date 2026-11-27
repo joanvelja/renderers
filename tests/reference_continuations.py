@@ -17,8 +17,7 @@ REASONING = "Check the weather carefully."
 ANSWER = "It is sunny in Tokyo."
 
 MESSAGES = [{"role": "user", "content": "Check the weather."}]
-"""The conversation every reply served without tool calls answers
-(``served_key``)."""
+"""The conversation every reply the fixture pins answers (``served_key``)."""
 
 
 def reference_continuation(tok, case, kwargs, messages, tools, *, calls=0, content=""):
@@ -172,26 +171,15 @@ def reference_continuation(tok, case, kwargs, messages, tools, *, calls=0, conte
 
 
 AFTER = "\nAfter."
-"""Text a reply carries after its last tool call, where vLLM's tool parsers
-part ways once they parse no calls."""
+"""Text a reply carries after its last tool call."""
 
 BEFORE = "Before."
 """Content a reference tool-call reply carries beside its call, where the
 template puts it (before the call, except Gemma 4 and Harmony's final message)."""
 
 BEFORE_KWARGS: dict[str, dict | None] = {
-    # The template can't render text beside a call: DeepSeek V3 drops the
-    # calls, Llama 3 and Muse Glimmer the text.
+    # The template can't render text beside a call: it drops the calls.
     "deepseek-v3": None,
-    "llama-3": None,
-    "muse-glimmer": None,
-    # The template renders a tool-call turn without its reasoning, while the
-    # checkpoints think by default: vLLM's qwen3 parser reads a reply that opens
-    # no think block as reasoning, and the template has no switch to turn it off.
-    "prime-qwen3": None,
-    # vLLM renders DeepSeek V4 in thinking mode unless the request turns it off
-    # (vllm/tokenizers/deepseek_v4.py:28-33); renderers defaults to chat mode.
-    "deepseek-v4": {"enable_thinking": True},
 }
 """Template settings of the reply with ``BEFORE`` beside its call, by renderer
 (default: the template's defaults); ``None`` has no such reply."""
@@ -199,106 +187,6 @@ BEFORE_KWARGS: dict[str, dict | None] = {
 # Hand-written replies, each turning on one rule of its format's vLLM parsers:
 # name -> (model, completion text).
 SERVED_REPLIES = {
-    # llama3_json: no parser adjusts the request, so special tokens are skipped.
-    "llama-3-python-tag": (
-        "meta-llama/Llama-3.2-1B-Instruct",
-        '<|python_tag|>{"name": "get_weather", "parameters": {"city": "Tokyo"}}'
-        "<|eom_id|>",
-    ),
-    # muse_glimmer: the to=user body ends before one final LF (`$`).
-    "muse-glimmer-final-newline": (
-        "meta-models/Muse-Glimmer-30B",
-        " to=user<|message|>Hello\n<|eot|>",
-    ),
-    # muse_glimmer: the whitespace before that LF stays content.
-    "muse-glimmer-trailing-whitespace": (
-        "meta-models/Muse-Glimmer-30B",
-        " to=user<|message|>Sunny in Tokyo.  \n\n<|eot|>",
-    ),
-    # inkling: a text segment's trailing whitespace stays content.
-    "inkling-trailing-whitespace": (
-        "thinkingmachines/Inkling",
-        "<|content_thinking|>Need weather.<|end_message|><|message_model|>"
-        "<|content_text|>Sunny in Tokyo.  \n<|content_model_end_sampling|>",
-    ),
-    # hermes + qwen3: vLLM keeps the content's trailing whitespace, which
-    # renderers strips.
-    "qwen3-trailing-whitespace": (
-        "Qwen/Qwen3-8B",
-        "<think>\nNeed weather.\n</think>\n\nSunny in Tokyo.  \n<|im_end|>",
-    ),
-    # Harmony: commentary without a recipient is content, the tool message is
-    # dropped. The reply follows the analysis header renderers' prompt prefills.
-    "gpt-oss-preamble-call": (
-        "openai/gpt-oss-20b",
-        "Need weather.<|end|><|start|>assistant<|channel|>commentary<|message|>"
-        "Let me check.<|end|><|start|>assistant<|channel|>commentary "
-        'to=functions.get_weather <|constrain|>json<|message|>{"city": "Tokyo"}'
-        "<|call|>",
-    ),
-    # Harmony: the final channel is content.
-    "gpt-oss-final": (
-        "openai/gpt-oss-20b",
-        "Need weather.<|end|><|start|>assistant<|channel|>final<|message|>"
-        "Sunny in Tokyo.<|return|>",
-    ),
-    # gemma4: text before a call stays content (its template renders text after
-    # calls, so no reference reply has it before).
-    "gemma4-text-before-call": (
-        "google/gemma-4-31B-it",
-        'Before.<|tool_call>call:get_weather{city:<|"|>Tokyo<|"|>}<tool_call|>'
-        "<|tool_response>",
-    ),
-    # qwen3 grammar: a bare <function= opens a call; the text after its
-    # </function> stays out of the content until a </tool_call>.
-    "qwen3.5-bare-function": (
-        "Qwen/Qwen3.5-9B",
-        "Check.\n</think>\n\nSure.\n<function=get_weather>\n<parameter=city>\n"
-        "Tokyo\n</parameter>\n</function>\nafter<|im_end|>",
-    ),
-    # qwen3 grammar: an unclosed name returns to the content at </tool_call>.
-    "qwen3.5-unclosed-name": (
-        "Qwen/Qwen3.5-9B",
-        "Check.\n</think>\n\nSure.\n<tool_call>\n<function=get_weather\n"
-        "</tool_call>\nAfter.<|im_end|>",
-    ),
-    # qwen3 grammar: a <tool_call> in a name opens a wrapper, where a ">" opens
-    # no body, so the </tool_call> returns to the content.
-    "qwen3.5-tool-call-in-name": (
-        "Qwen/Qwen3.5-9B",
-        "Check.\n</think>\n\nSure.\n<tool_call>\n<function=get_weather"
-        "<tool_call>\n<parameter=city>\nTokyo\n</parameter>\n</tool_call>\n"
-        "After.<|im_end|>",
-    ),
-    # qwen3 grammar: a <function= in a name keeps the name open until its ">",
-    # and the body that opens swallows the </tool_call> and the text after it.
-    "qwen3.5-function-in-name": (
-        "Qwen/Qwen3.5-9B",
-        "Check.\n</think>\n\nSure.\n<tool_call>\n<function=get_weather"
-        "<function=get_time>\n</tool_call>\nAfter.<|im_end|>",
-    ),
-    # qwen3 grammar: a <function= in a body opens a name, which an unclosed
-    # name's </tool_call> leaves for the content.
-    "qwen3.5-function-in-body": (
-        "Qwen/Qwen3.5-9B",
-        "Check.\n</think>\n\nSure.\n<tool_call>\n<function=get_weather>\n"
-        "<parameter=city>\nTokyo\n</parameter>\n<function=get_time\n"
-        "</tool_call>\nAfter.<|im_end|>",
-    ),
-    # qwen3 grammar with its reasoning parser: a </think> read in content is
-    # dropped.
-    "qwen3.5-repeated-think-end": (
-        "Qwen/Qwen3.5-9B",
-        "Check.\n</think>\n\nSure.\n</think>\n\nMore.<|im_end|>",
-    ),
-    # parser engine: a special token (all_special_tokens) its grammar doesn't
-    # name is dropped from reasoning and content alike; <tts_pad>, flagged
-    # special but not listed, stays.
-    "qwen3.5-special-tokens": (
-        "Qwen/Qwen3.5-9B",
-        "Check<|vision_start|>.\n</think>\n\nSure.<|vision_end|> More<tts_pad>."
-        "<|im_end|>",
-    ),
     # deepseek_r1, a legacy reasoning parser: the content is all the text after
     # the first </think>, a repeated one included.
     "deepseek-r1-repeated-think-end": (
@@ -338,42 +226,19 @@ def tool_reply_with_text_after(
     return sampled[:end] + after + [sampled[end]]
 
 
-def reasoning_left_in_content(model, chat_template_kwargs):
-    """Whether the pair ``model`` is served with leaves a reply's reasoning in
-    vLLM's content, where renderers splits it off, for a request sending
-    ``chat_template_kwargs``: the README's listed gaps, by checkpoint. There the
-    fixture pins the content after vLLM's reasoning closer and the split is
-    renderers' own; anywhere else reasoning left in the content is the pair's."""
-    kwargs = chat_template_kwargs
-    if model == "tencent/Hy3":
-        # hy_v3 doesn't split under reasoning_effort "no_think", its default
-        # (vllm/reasoning/hy_v3_reasoning_parser.py:40-50).
-        return kwargs.get("reasoning_effort", "no_think") == "no_think"
-    if model == "poolside/Laguna-S-2.1":
-        # poolside_v1 splits only when the request turns thinking on
-        # (deepseek_v3_reasoning_parser.py:28-37); the template thinks unasked.
-        return not (kwargs.get("thinking") or kwargs.get("enable_thinking"))
-    # minimax_m2_append_think serves the whole reply as content, behind a
-    # "<think>" (minimax_m2_reasoning_parser.py:58-61).
-    return model == "MiniMaxAI/MiniMax-M2.5"
-
-
 AUTO_TOOL_PARSERS = frozenset({"deepseek_v3"})
-"""Tool parsers whose replies the fixture also pins as served with the tools
-under tool_choice="auto", the one tool_choice besides "none" whose parse
-(``parse_response(tool_calls=True)``) renderers claims is vLLM's."""
+"""Tool parsers whose replies the fixture pins as served with the tools under
+tool_choice="auto", whose parse renderers claims is vLLM's."""
 
 
 def served_key(model, tools, completion_ids, chat_template_kwargs, tool_choice):
     """The fixture's key for a reply: a digest of the model, whether the request
     offers tools, the reply's token ids, the template kwargs it sends and its
-    tool_choice, which only "auto" adds to the digest. It names what vLLM serves
-    only for the fixed ``MESSAGES`` and ``TOOLS``. The prompt isn't in it:
+    tool_choice, "auto". It names what vLLM serves only for the fixed
+    ``MESSAGES`` and ``TOOLS``. The prompt isn't in it:
     gpt-oss's and Muse Glimmer's print today's date, which vLLM's parse doesn't
     read, so a key over it would expire the fixture daily."""
-    inputs = [model, bool(tools), completion_ids, chat_template_kwargs]
-    if tool_choice == "auto":
-        inputs.append(tool_choice)
-    elif tool_choice != "none":
+    if tool_choice != "auto":
         raise ValueError(f"the fixture pins no tool_choice={tool_choice!r} reply")
+    inputs = [model, bool(tools), completion_ids, chat_template_kwargs, tool_choice]
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:16]

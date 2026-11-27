@@ -421,12 +421,10 @@ class Llama3Renderer:
         *,
         tools: list[ToolSpec] | None = None,
         prompt_ids: list[int] | None = None,
-        tool_calls: bool = True,
     ) -> ParsedResponse:
         return parse_llama_3(
             self._tokenizer,
             token_ids,
-            scan_tool_calls=tool_calls,
             stop_ids={self._eot, self._end_of_text, self._eom},
         )
 

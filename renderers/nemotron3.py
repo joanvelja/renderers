@@ -525,7 +525,6 @@ class Nemotron3Renderer:
         *,
         tools: list[ToolSpec] | None = None,
         prompt_ids: list[int] | None = None,
-        tool_calls: bool = True,
     ) -> ParsedResponse:
         stop_ids = {self._im_end}
         if self._endoftext is not None:
@@ -533,7 +532,6 @@ class Nemotron3Renderer:
         return parse_qwen35(
             self._tokenizer,
             token_ids,
-            drop_tool_calls=not tool_calls,
             stop_ids=stop_ids,
             think_id=self._think,
             think_end_id=self._think_end,

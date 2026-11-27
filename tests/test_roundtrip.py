@@ -19,14 +19,13 @@ from reference_continuations import (
     MESSAGES,
     REASONING,
     SERVED_REPLIES,
-    reasoning_left_in_content,
     reference_continuation,
     served_key,
     tool_reply_with_text_after,
 )
 from replay import assert_evidence, replay_client
 
-from renderers import VLLM_CHAT_PARITY, VllmParsers, create_renderer
+from renderers import VLLM_CHAT_PARITY, create_renderer
 from renderers.base import MODEL_RENDERER_MAP, ToolCallParseStatus, vllm_parsers_for
 from renderers.client import generate
 from renderers.configs import config_from_name
@@ -143,72 +142,14 @@ _SERVED = json.loads(
 )
 
 
-def _content_in_renderers_convention(renderer_name: str, content: str) -> str:
-    """vLLM's ``content`` under renderers' whitespace convention for the format:
-    outer whitespace stripped, as every parse but these does; kept by Inkling's
-    and Muse Glimmer's; kept by DeepSeek V4's, whose whitespace-only content is
-    "" (``parse_deepseek_v4``)."""
-    if renderer_name in {"inkling", "muse-glimmer"}:
-        return content
-    if renderer_name == "deepseek-v4":
-        return content if content.strip() else ""
-    return content.strip()
+def _served_auto(renderer_name: str, model: str) -> bool:
+    """Whether the fixture pins ``model``'s replies under tool_choice="auto"."""
+    pair = vllm_parsers_for(config_from_name(renderer_name), model)
+    return pair is not None and pair.tool in AUTO_TOOL_PARSERS
 
 
-def _reasoning_in_renderers_convention(renderer_name: str, reasoning: str) -> str:
-    """vLLM's ``reasoning`` under renderers' whitespace convention for the
-    format: outer whitespace stripped, as every parse but these does; kept by
-    Inkling's, Muse Glimmer's, and Laguna XS-2.1's and S-2.1's; right-stripped by
-    GLM's and DeepSeek V4's; outer newlines stripped by Laguna XS.2's and M.1's
-    (``parse_laguna_xs2``)."""
-    if renderer_name in {"inkling", "muse-glimmer", "laguna-xs-2.1", "laguna-s-2.1"}:
-        return reasoning
-    if renderer_name == "deepseek-v4" or renderer_name.startswith("glm-"):
-        return reasoning.rstrip()
-    if renderer_name in {"laguna-xs.2", "laguna-m.1"}:
-        return reasoning.strip("\n")
-    return reasoning.strip()
-
-
-async def _served_without_tool_calls(renderer, model, sampled, kwargs, tools):
-    """Parse sampled through generate(tool_calls=False) and check it
-    against the content vLLM serves for it (vllm_chat_reference.py)."""
-    assert _SERVED["vllm"] == VLLM_CHAT_PARITY
-    ctk = {k: v for k, v in kwargs.items() if v is not None}
-    key = served_key(model, tools, sampled, ctk, "none")
-    assert key in _SERVED["served"], (
-        "no vLLM content for this reply: regenerate fixtures/vllm_chat_content.json"
-    )
-    async with replay_client([(sampled, "stop")], []) as client:
-        result = await generate(
-            client=client,
-            renderer=renderer,
-            model=model,
-            messages=MESSAGES,
-            tools=tools,
-            max_prompt_len=100000,
-            tool_calls=False,
-        )
-    served = _SERVED["messages"][_SERVED["served"][key]]
-    # Exactly vLLM's content and reasoning, up to the format's own whitespace
-    # convention on every reply; any other difference is this parse's. Where
-    # vLLM's pair leaves the reasoning in its content (a listed gap), the fixture
-    # holds the content after its closer, and the split is renderers' own.
-    name = MODEL_RENDERER_MAP[model]
-    assert result["content"] == _content_in_renderers_convention(
-        name, served["content"]
-    )
-    if served["reasoning"] is not None or not reasoning_left_in_content(model, ctk):
-        assert (result["reasoning_content"] or "") == (
-            _reasoning_in_renderers_convention(name, served["reasoning"] or "")
-        )
-    assert result["tool_calls"] == []
-    assert result["finish_reason"] == "stop"
-    return result, served["content"]
-
-
-# Every reference tool-call reply, and one per checkpoint with text beside its
-# call (``BEFORE_KWARGS``).
+# Every reference tool-call reply the fixture pins, and one per such checkpoint
+# with text beside its call (``BEFORE_KWARGS``).
 _SERVED_CASES = [pytest.param(*p.values, "", id=p.id) for p in _CASES if p.values[2]]
 _SERVED_CASES += [
     pytest.param(case, kwargs, 1, BEFORE, id=f"{case.model}-{kwargs}-{BEFORE}-calls=1")
@@ -216,68 +157,19 @@ _SERVED_CASES += [
     if case.resolved_renderer != "default"
     and (kwargs := BEFORE_KWARGS.get(case.resolved_renderer, {})) is not None
 ]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("tools", [TOOLS, None], ids=["tools", "no-tools"])
-@pytest.mark.parametrize("case,kwargs,calls,content", _SERVED_CASES)
-async def test_reference_tool_calls_parsed_without_tool_calls(
-    case, kwargs, calls, content, tools
-):
-    """``tool_calls=False`` serves a reply carrying tool calls, text after them
-    and ``content`` beside them as vLLM's chat path does under
-    tool_choice="none" with the pair the checkpoint is served with
-    (``vllm_parsers_for``): with the tools, the whole reply; without tools, the
-    streamed one (they differ only for an engine-based pair). No calls, finish
-    "stop", and the reasoning: vLLM's, and the reference's."""
-    tok = _tokenizer(case.model)
-    renderer = create_renderer(
-        tok,
-        config_from_name(case.resolved_renderer),
-        chat_template_kwargs=kwargs or None,
-    )
-    served = vllm_parsers_for(config_from_name(case.resolved_renderer), case.model)
-    assert served == VllmParsers(*_SERVED["pairs"][case.model])
-    sampled = tool_reply_with_text_after(
-        tok, renderer, case, kwargs, MESSAGES, TOOLS, calls, content
-    )
-    assert content in tok.decode(sampled)
-    _, _, reasoning = reference_continuation(
-        tok, case, kwargs, MESSAGES, TOOLS, calls=calls, content=content
-    )
-    result, want = await _served_without_tool_calls(
-        renderer, case.model, sampled, kwargs, tools
-    )
-    # The markup rule renderers derives from the served pair is vLLM's.
-    assert ("get_weather" in want) is not served.drops_tool_markup
-    assert (result["reasoning_content"] or "").strip() == reasoning
-    assert result["reasoning_complete"] is True
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("tools", [TOOLS, None], ids=["tools", "no-tools"])
-@pytest.mark.parametrize("reply", sorted(SERVED_REPLIES))
-async def test_reply_parsed_without_tool_calls_as_vllm_serves_it(reply, tools):
-    """Replies turning on one rule of the format's vLLM parsers
-    (``SERVED_REPLIES``), parsed without tool calls."""
-    model, text = SERVED_REPLIES[reply]
-    tok = _tokenizer(model)
-    renderer = create_renderer(tok, config_from_name(MODEL_RENDERER_MAP[model]))
-    sampled = tok.encode(text, add_special_tokens=False)
-    await _served_without_tool_calls(renderer, model, sampled, {}, tools)
-
-
-def _served_auto(renderer_name: str, model: str) -> bool:
-    """Whether the fixture pins ``model``'s replies under tool_choice="auto"."""
-    pair = vllm_parsers_for(config_from_name(renderer_name), model)
-    return pair is not None and pair.tool in AUTO_TOOL_PARSERS
+_SERVED_CASES = [
+    p
+    for p in _SERVED_CASES
+    if _served_auto(p.values[0].resolved_renderer, p.values[0].model)
+]
 
 
 async def _served_with_tool_calls(renderer, model, sampled, kwargs):
     """Parse sampled through generate() with the tools and check it against
     what vLLM's chat path serves for it under tool_choice="auto"
     (vllm_chat_reference.py): content and reasoning up to the format's
-    whitespace convention, and the tool calls."""
+    outer whitespace, which the ``deepseek_v3`` parses strip, and the tool
+    calls."""
     assert _SERVED["vllm"] == VLLM_CHAT_PARITY
     ctk = {k: v for k, v in kwargs.items() if v is not None}
     key = served_key(model, TOOLS, sampled, ctk, "auto")
@@ -294,13 +186,8 @@ async def _served_with_tool_calls(renderer, model, sampled, kwargs):
             max_prompt_len=100000,
         )
     served = _SERVED["messages"][_SERVED["served"][key]]
-    name = MODEL_RENDERER_MAP[model]
-    assert result["content"] == _content_in_renderers_convention(
-        name, served["content"]
-    )
-    assert (result["reasoning_content"] or "") == _reasoning_in_renderers_convention(
-        name, served["reasoning"] or ""
-    )
+    assert result["content"] == served["content"].strip()
+    assert (result["reasoning_content"] or "") == (served["reasoning"] or "").strip()
     assert [
         (call.name, call.arguments)
         for call in result["tool_calls"]
@@ -310,14 +197,7 @@ async def _served_with_tool_calls(renderer, model, sampled, kwargs):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "case,kwargs,calls,content",
-    [
-        p
-        for p in _SERVED_CASES
-        if _served_auto(p.values[0].resolved_renderer, p.values[0].model)
-    ],
-)
+@pytest.mark.parametrize("case,kwargs,calls,content", _SERVED_CASES)
 async def test_reference_tool_calls_parsed_as_vllm_serves_tool_choice_auto(
     case, kwargs, calls, content
 ):
@@ -337,16 +217,9 @@ async def test_reference_tool_calls_parsed_as_vllm_serves_tool_choice_auto(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "reply",
-    sorted(
-        reply
-        for reply, (model, _) in SERVED_REPLIES.items()
-        if _served_auto(MODEL_RENDERER_MAP[model], model)
-    ),
-)
+@pytest.mark.parametrize("reply", sorted(SERVED_REPLIES))
 async def test_reply_parsed_as_vllm_serves_tool_choice_auto(reply):
-    """``SERVED_REPLIES`` of such a tool parser, parsed with the tools."""
+    """``SERVED_REPLIES``, parsed with the tools."""
     model, text = SERVED_REPLIES[reply]
     tok = _tokenizer(model)
     renderer = create_renderer(tok, config_from_name(MODEL_RENDERER_MAP[model]))

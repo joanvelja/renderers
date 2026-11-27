@@ -318,12 +318,10 @@ class MiniMaxM2Renderer:
         *,
         tools: list[ToolSpec] | None = None,
         prompt_ids: list[int] | None = None,
-        tool_calls: bool = True,
     ) -> ParsedResponse:
         return parse_minimax(
             self._tokenizer,
             token_ids,
-            scan_tool_calls=tool_calls,
             stop_ids={self._eos},
             think_id=self._think,
             think_end_id=self._think_end,

@@ -295,12 +295,10 @@ class DeepSeekV3Renderer:
         *,
         tools: list[ToolSpec] | None = None,  # noqa: ARG002 — args land in a ```json fence, schema not needed
         prompt_ids: list[int] | None = None,
-        tool_calls: bool = True,
     ) -> ParsedResponse:
         return parse_deepseek_v3(
             self._tokenizer,
             token_ids,
-            scan_tool_calls=tool_calls,
             stop_ids={self._eos},
             tool_calls_begin_id=self._tool_calls_begin,
             tool_calls_end_id=self._tool_calls_end,

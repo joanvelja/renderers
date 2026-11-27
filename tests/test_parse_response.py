@@ -362,3 +362,71 @@ def teardown_module():
     _prime_qwen3.cache_clear()
     _kimi_k25.cache_clear()
     _deepseek_v3.cache_clear()
+
+
+def test_tool_calls_are_parsed_on_every_reply():
+    """No renderer's ``parse_response`` and not ``generate`` takes a switch to
+    parse a reply without its tool calls: a caller that doesn't want them drops
+    the parsed calls."""
+    import inspect
+
+    from renderers.base import RENDERER_REGISTRY, _populate_registry
+    from renderers.client import generate
+
+    _populate_registry()
+    assert "tool_calls" not in inspect.signature(generate).parameters
+    for name, cls in RENDERER_REGISTRY.items():
+        assert "tool_calls" not in inspect.signature(cls.parse_response).parameters, (
+            name
+        )
+    tokenizer = load_tokenizer("Qwen/Qwen3-0.6B")
+    with pytest.raises(TypeError, match="tool_calls"):
+        create_renderer(tokenizer).parse_response([], tool_calls=False)
+
+
+_GET_WEATHER = '{"name": "get_weather", "arguments": {"city": "Tokyo"}}'
+
+
+@pytest.mark.parametrize(
+    "model, reply",
+    [
+        (
+            "Qwen/Qwen3-0.6B",
+            f"Before.\n<tool_call>\n{_GET_WEATHER}\n</tool_call>\nAfter.<|im_end|>",
+        ),
+        (
+            "PrimeIntellect/Qwen3-0.6B",
+            "Before.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n"
+            "</parameter>\n</function>\n</tool_call>\nAfter.<|im_end|>",
+        ),
+    ],
+    ids=["qwen3", "prime-qwen3"],
+)
+def test_text_after_a_tool_call_is_lost(model, reply):
+    """Accepted cost of always parsing calls: in these families the content ends
+    at the first call, so text after the calls is in neither the content nor a
+    call, even for a request offering no tools."""
+    tokenizer = load_tokenizer(model)
+    parsed = create_renderer(tokenizer).parse_response(
+        tokenizer.encode(reply, add_special_tokens=False), prompt_ids=[]
+    )
+    assert parsed.content == "Before."
+    assert [(call.name, call.arguments) for call in parsed.tool_calls] == [
+        ("get_weather", {"city": "Tokyo"})
+    ]
+    assert "After." not in parsed.content + (parsed.reasoning_content or "")
+
+
+def test_a_llama_json_answer_without_tools_parses_as_a_call():
+    """Accepted cost of always parsing calls: Llama 3's calls are bare JSON, so a
+    reply that is one JSON object naming a function is a call even when the
+    request offered no tools, and its content is empty."""
+    tokenizer = load_tokenizer("meta-llama/Llama-3.2-1B-Instruct")
+    reply = '{"name": "get_weather", "parameters": {"city": "Tokyo"}}<|eot_id|>'
+    parsed = create_renderer(tokenizer).parse_response(
+        tokenizer.encode(reply, add_special_tokens=False), prompt_ids=[]
+    )
+    assert parsed.content == ""
+    assert [(call.name, call.arguments) for call in parsed.tool_calls] == [
+        ("get_weather", {"city": "Tokyo"})
+    ]

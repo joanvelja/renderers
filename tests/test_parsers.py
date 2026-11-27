@@ -139,29 +139,6 @@ def test_default_renderer_uses_parsers():
     assert parsed.tool_calls[0].status == ToolCallParseStatus.OK
 
 
-def test_default_renderer_with_a_tool_parser_refuses_a_parse_without_tool_calls():
-    """Its vLLM parser pair isn't pinned, so it can't serve a reply as vLLM's chat
-    path would under tool_choice="none"; without a tool parser there's no scan to
-    skip, and the parse is the same."""
-    from renderers import DefaultRendererConfig, create_renderer
-    from renderers.base import require_vllm_parsers_for
-
-    tok = load_tokenizer("Qwen/Qwen3-0.6B")
-    completion = 'ok\n<tool_call>\n{"name": "f", "arguments": {}}\n</tool_call>'
-    ids = tok.encode(completion, add_special_tokens=False)
-    parsing = create_renderer(tok, DefaultRendererConfig(tool_parser="qwen3"))
-    with pytest.raises(ValueError, match="DefaultRenderer parses tool calls but pins"):
-        parsing.parse_response(list(ids), tool_calls=False)
-    with pytest.raises(ValueError, match="renderer 'default' parses tool calls but"):
-        require_vllm_parsers_for(DefaultRendererConfig(tool_parser="qwen3"), "m/x")
-    plain = create_renderer(tok, DefaultRendererConfig())
-    assert plain.parse_response(list(ids), tool_calls=False) == plain.parse_response(
-        list(ids)
-    )
-    require_vllm_parsers_for(DefaultRendererConfig(), "m/x")
-    require_vllm_parsers_for(None, "m/unmapped")
-
-
 _TEXT_ONLY_RENDERER = """
 from typing import Literal
 
@@ -247,9 +224,9 @@ def test_a_checkpoint_is_served_its_own_pair_under_the_renderer_it_maps_to(
     """Kimi-K2-Instruct answers without thinking, so it is served without a
     reasoning parser, through auto or its own renderer; any other model or
     renderer gets the renderer's pair. An entry may change only the reasoning
-    parser: the renderer's parse follows the tool parser's markup rule, so an
-    entry changing the tool parser, or the markup rule with a legacy reasoning
-    parser, is refused."""
+    parser: the renderer parses its format's tool calls, so an entry changing
+    the tool parser, or its markup rule with a legacy reasoning parser, is
+    refused."""
     from renderers import VllmParsers
     from renderers.base import MODEL_VLLM_PARSERS, vllm_parsers_for
     from renderers.configs import config_from_name
@@ -300,11 +277,11 @@ def test_an_entry_for_a_checkpoint_the_renderer_map_lacks_is_refused_by_name(
 def test_an_entry_dropping_the_reasoning_parser_the_parse_assumes_is_refused(
     monkeypatch, model, renderer
 ):
-    """A qwen3_coder renderer parses a reply without tool calls as vLLM's
-    qwen3_coder engine serves it beside a reasoning parser, which drops a
-    </think> in the content; without one the engine keeps it. An entry serving
-    such a checkpoint without a reasoning parser is refused, naming its renderer
-    and the parse that assumes one."""
+    """A qwen3_coder renderer's parse splits the reasoning at a </think>, as
+    vLLM's qwen3_coder engine does beside a reasoning parser; without one the
+    engine keeps it in the content. An entry serving such a checkpoint without
+    a reasoning parser is refused, naming its renderer and the parse that
+    assumes one."""
     from renderers import VllmParsers
     from renderers.base import MODEL_VLLM_PARSERS, vllm_parsers_for
 

@@ -1,6 +1,6 @@
-"""Regenerate ``fixtures/vllm_chat_content.json``: the content and reasoning
-vLLM's chat path serves for each reply ``test_roundtrip.py`` parses without tool
-calls, and for a tool parser in ``AUTO_TOOL_PARSERS`` what it serves with them.
+"""Regenerate ``fixtures/vllm_chat_content.json``: what vLLM's chat path serves
+under tool_choice="auto" for each reply ``test_roundtrip.py`` parses with a tool
+parser in ``AUTO_TOOL_PARSERS``.
 
 Two steps, from the repo root. The replies come from this project's environment,
 so they are the ones the tests build:
@@ -12,34 +12,24 @@ release that served it, which ``test_roundtrip.py`` requires to be
 ``VLLM_CHAT_PARITY``.
 
 Each reply goes through vLLM's own parser stack as ``chat_completion/serving.py``
-drives it, with the pair its model is served with (``vllm_parsers_for``) and
-``tool_choice="none"``: with the tools, the whole reply (``:996-1044``: the
-parser is given the prompt, then parses the reply); without tools, the streamed
-reply for an engine-based pair (``:712-717``, ``stream_processor.py:76-91``) and
-the whole one otherwise. Its output is detokenized by vLLM's own v1 detokenizer
-(``IncrementalDetokenizer``, primed with the prompt, the stop token excluded),
-fast or slow as the tokenizer is. A Harmony
-(gpt-oss) reply is parsed from the channel header renderers' prompt prefills,
-where vLLM's prompt ends. A reply whose tool parser is in ``AUTO_TOOL_PARSERS``
-is also served with the tools under ``tool_choice="auto"``, whole: the request
-adjusted as for any tool_choice but "none" (``online_renderer.py:850-855``), the
-reply parsed (``serving.py:1014-1020``) and its message fields assembled
-(``message_assembly.py:53-62``), tool calls kept.
+drives it, with the pair its model is served with (``vllm_parsers_for``), the
+tools and ``tool_choice="auto"``, whole: the request adjusted as for any
+tool_choice but "none" (``online_renderer.py:850-855``), the parser given the
+prompt, the reply parsed (``serving.py:1014-1020``) and its message fields
+assembled (``message_assembly.py:53-62``), tool calls kept. Its output is
+detokenized by vLLM's own v1 detokenizer (``IncrementalDetokenizer``, primed with
+the prompt, the stop token excluded), fast or slow as the tokenizer is.
 
 The fixture maps a digest of each reply's inputs (``served_key``: the model,
-whether tools are offered, the reply's ids, the template kwargs and a
-tool_choice other than "none") to an index into its ``messages``, vLLM's content
-and reasoning, plus its tool calls (name, arguments) under "auto", and records
-each model's pair. Where vLLM's pair leaves the reasoning in the content and renderers splits
-it off, a gap listed per checkpoint (``reasoning_left_in_content``), the fixture
-keeps the content after vLLM's reasoning closer: there the split is renderers'
-convention, not this parse's. Anywhere else the pair is wrong, and the
-regeneration refuses it.
+whether tools are offered, the reply's ids, the template kwargs and the
+tool_choice) to an index into its ``messages``, vLLM's content, reasoning and
+tool calls (name, arguments), and records each model's pair. A reply whose
+reasoning vLLM's pair leaves in the content, where renderers splits it off, is
+refused.
 """
 
 import json
 import os
-import re
 import sys
 from functools import cache
 from pathlib import Path
@@ -47,7 +37,6 @@ from pathlib import Path
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 FIXTURE = Path(__file__).parent / "fixtures" / "vllm_chat_content.json"
-_REASONING_CLOSE = re.compile(r"</think(?::opensource)?>")
 
 
 @cache
@@ -61,6 +50,7 @@ def replies(out_path):
     """Every reply the tests parse, with what serving it needs."""
     from parity import MODEL_CATALOG, TOOLS, kwarg_combinations
     from reference_continuations import (
+        AUTO_TOOL_PARSERS,
         BEFORE,
         BEFORE_KWARGS,
         MESSAGES,
@@ -75,10 +65,11 @@ def replies(out_path):
     cases = []
     for case in MODEL_CATALOG:
         name = case.resolved_renderer
-        if name == "default":
+        pair = vllm_parsers_for(config_from_name(name), case.model)
+        if pair is None or pair.tool not in AUTO_TOOL_PARSERS:
             continue
         for kwargs in kwarg_combinations(case):
-            for calls in [1] if name in {"llama-3", "gpt-oss"} else [1, 2]:
+            for calls in [1, 2]:
                 reply_id = f"{case.model}-{kwargs}-calls={calls}"
                 cases.append((reply_id, case, case.model, name, kwargs, calls, ""))
         if (kwargs := BEFORE_KWARGS.get(name, {})) is not None:
@@ -110,12 +101,9 @@ def replies(out_path):
             "ids": ids,
             "stops": renderer.get_stop_token_ids(),
         }
-        for label, tools in (("tools", TOOLS), ("no_tools", None)):
-            prompt = renderer.render_ids(
-                MESSAGES, tools=tools, add_generation_prompt=True
-            )
-            split = renderer.parse_response(ids, tools=tools, prompt_ids=prompt)
-            entry[label] = {"prompt": prompt, "reasoning": split.reasoning_content}
+        prompt = renderer.render_ids(MESSAGES, tools=TOOLS, add_generation_prompt=True)
+        split = renderer.parse_response(ids, tools=TOOLS, prompt_ids=prompt)
+        entry["prompt"], entry["reasoning"] = prompt, split.reasoning_content
         out.append(entry)
         print(reply_id, flush=True)
     Path(out_path).write_text(json.dumps(out))
@@ -150,24 +138,10 @@ def _detokenize(tok, request, prompt_ids, ids):
     return pieces
 
 
-def _harmony_prefill(tok, prompt_ids):
-    """Split renderers' gpt-oss prompt where vLLM's ends: vLLM's Harmony prompt
-    stops at ``<|start|>assistant`` and the model samples the channel header,
-    which renderers prefills (``<|channel|>analysis<|message|>``). vLLM parses
-    the reply from that header on, so the prefill goes in front of the reply."""
-    start = tok.convert_tokens_to_ids("<|start|>")
-    header = max(i for i, t in enumerate(prompt_ids) if t == start) + 1
-    role = tok.encode("assistant", add_special_tokens=False)
-    assert prompt_ids[header : header + len(role)] == role, "no assistant header"
-    split = header + len(role)
-    return prompt_ids[:split], prompt_ids[split:]
-
-
-def _serve(
-    tok, model, pair, prompt_ids, ids, stop_ids, *, tools, ctk, tool_choice, stream
-):
-    """(reasoning, content, tool calls) of vLLM's reply to ``ids`` under
-    ``tool_choice``: the calls as (name, arguments), none under "none"."""
+def _serve(tok, model, pair, prompt_ids, ids, stop_ids, *, ctk):
+    """(reasoning, content, tool calls) of vLLM's whole reply to ``ids`` with
+    the tools under tool_choice="auto": the calls as (name, arguments)."""
+    from parity import TOOLS
     from reference_continuations import MESSAGES
     from vllm.entrypoints.openai.chat_completion.message_assembly import (
         assemble_chat_message_fields,
@@ -175,13 +149,7 @@ def _serve(
     from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
     from vllm.parser.parser_manager import ParserManager
 
-    harmony = pair.tool == "openai"
-    if harmony:
-        prompt_ids, prefill = _harmony_prefill(tok, prompt_ids)
-        ids = prefill + ids
-    data = {"model": model, "messages": MESSAGES, "tool_choice": tool_choice}
-    if tools:
-        data["tools"] = tools
+    data = {"model": model, "messages": MESSAGES, "tools": TOOLS, "tool_choice": "auto"}
     if ctk:
         data["chat_template_kwargs"] = ctk
     request = ChatCompletionRequest.model_validate(data)
@@ -190,7 +158,7 @@ def _serve(
         reasoning_parser_name=pair.reasoning,
         enable_auto_tools=True,
         model_name=model,
-        is_harmony=harmony,
+        is_harmony=False,
         tokenizer=tok,
     )
     template_kwargs = request.build_chat_params(None, "auto").chat_template_kwargs
@@ -200,64 +168,38 @@ def _serve(
             tok, request.tools, chat_template_kwargs=template_kwargs, model_config=None
         )
 
-    # A reasoning parser, a tool_choice but "none" (or Harmony) adjusts the
-    # request (online_renderer.py:850-875, Harmony :529-545). The prompt it is
-    # given there first (set_prompt_token_ids) only matters to the parse, not
-    # to the request.
-    if (
-        harmony
-        or parser_cls.always_adjust_request
-        or parser_cls.reasoning_parser_cls is not None
-        or tool_choice != "none"
-    ):
-        request = parser().adjust_request(request=request) or request
+    # A tool_choice but "none" adjusts the request (online_renderer.py:850-875).
+    # The prompt it is given there first (set_prompt_token_ids) only matters to
+    # the parse, not to the request.
+    request = parser().adjust_request(request=request) or request
     stopped = bool(ids) and ids[-1] in stop_ids
     text_ids = ids[:-1] if stopped else ids
     pieces = _detokenize(tok, request, prompt_ids, text_ids)
-    if not stream:
-        whole = parser()
-        whole.set_prompt_token_ids(list(prompt_ids))
-        reasoning, content, calls = whole.parse(
-            "".join(pieces), request, enable_auto_tools=True, model_output_token_ids=ids
-        )
-        fields = assemble_chat_message_fields(
-            request,
-            reasoning,
-            content,
-            calls,
-            enable_auto_tools=True,
-            parser_cls=parser_cls,
-        )
-        return (
-            fields.reasoning,
-            fields.content,
-            tuple((c.function.name, c.function.arguments) for c in fields.tool_calls),
-        )
-    assert tool_choice == "none", "only a tool_choice='none' reply is streamed"
-    streaming = parser()
-    steps = [(piece, [t]) for piece, t in zip(pieces, text_ids)]
-    if stopped:
-        steps.append(("", [ids[-1]]))
-    reasoning, content = "", ""
-    for n, (piece, delta_ids) in enumerate(steps):
-        delta = streaming.parse_delta(
-            piece, delta_ids, request, list(prompt_ids), finished=n == len(steps) - 1
-        )
-        if delta is not None:
-            reasoning += delta.reasoning or ""
-            content += delta.content or ""
-    return reasoning or None, content or None, ()
+    whole = parser()
+    whole.set_prompt_token_ids(list(prompt_ids))
+    reasoning, content, calls = whole.parse(
+        "".join(pieces), request, enable_auto_tools=True, model_output_token_ids=ids
+    )
+    fields = assemble_chat_message_fields(
+        request,
+        reasoning,
+        content,
+        calls,
+        enable_auto_tools=True,
+        parser_cls=parser_cls,
+    )
+    return (
+        fields.reasoning,
+        fields.content,
+        tuple((c.function.name, c.function.arguments) for c in fields.tool_calls),
+    )
 
 
 def serve(in_path):
     from importlib.metadata import version
 
     from parity import TOOLS
-    from reference_continuations import (
-        AUTO_TOOL_PARSERS,
-        reasoning_left_in_content,
-        served_key,
-    )
+    from reference_continuations import served_key
 
     from renderers import VllmParsers
 
@@ -267,41 +209,26 @@ def serve(in_path):
         tok = _tokenizer(model)
         pair = VllmParsers(*reply["pair"])
         pairs[model] = reply["pair"]
-        requests = [("tools", TOOLS, "none"), ("no_tools", None, "none")]
-        if pair.tool in AUTO_TOOL_PARSERS:
-            requests.append(("tools", TOOLS, "auto"))
-        for label, tools, tool_choice in requests:
-            reasoning, content, calls = _serve(
-                tok,
-                model,
-                pair,
-                reply[label]["prompt"],
-                reply["ids"],
-                set(reply["stops"]),
-                tools=tools,
-                ctk=ctk,
-                tool_choice=tool_choice,
-                stream=tools is None and pair.engine_based,
+        reasoning, content, calls = _serve(
+            tok,
+            model,
+            pair,
+            reply["prompt"],
+            reply["ids"],
+            set(reply["stops"]),
+            ctk=ctk,
+        )
+        content = content or ""
+        split = reply["reasoning"]
+        if reasoning is None and split and split.strip() in content:
+            raise ValueError(
+                f"{reply['id']}: vLLM's pair {pair} leaves the reasoning in the "
+                f"content for {model}: fix the pair"
             )
-            content = content or ""
-            split = reply[label]["reasoning"]
-            if reasoning is None and split and split.strip() in content:
-                if not reasoning_left_in_content(model, ctk):
-                    raise ValueError(
-                        f"{reply['id']}: vLLM's pair {pair} leaves the reasoning "
-                        f"in the content for {model}: fix the pair or list the "
-                        "gap (reasoning_left_in_content)"
-                    )
-                close = _REASONING_CLOSE.search(content)
-                if close is None:
-                    raise ValueError(
-                        f"{reply['id']}: no reasoning closer in {content!r}"
-                    )
-                content = content[close.end() :]
-            key = served_key(model, tools, reply["ids"], ctk, tool_choice)
-            message = (content, reasoning) + ((calls,) if tool_choice == "auto" else ())
-            if served.setdefault(key, message) != message:
-                raise ValueError(f"{reply['id']}: one input, two replies")
+        key = served_key(model, TOOLS, reply["ids"], ctk, "auto")
+        message = (content, reasoning, calls)
+        if served.setdefault(key, message) != message:
+            raise ValueError(f"{reply['id']}: one input, two replies")
         print(reply["id"], flush=True)
     messages = sorted(set(served.values()), key=json.dumps)
     index = {message: i for i, message in enumerate(messages)}
@@ -309,8 +236,8 @@ def serve(in_path):
         "vllm": version("vllm"),
         "pairs": pairs,
         "messages": [
-            {"content": c, "reasoning": r} | ({"tool_calls": auto[0]} if auto else {})
-            for c, r, *auto in messages
+            {"content": c, "reasoning": r, "tool_calls": calls}
+            for c, r, calls in messages
         ],
         "served": {key: index[message] for key, message in served.items()},
     }

@@ -363,12 +363,10 @@ class LagunaXS2Renderer:
         *,
         tools: list[ToolSpec] | None = None,
         prompt_ids: list[int] | None = None,
-        tool_calls: bool = True,
     ) -> ParsedResponse:
         return parse_laguna_xs2(
             self._tokenizer,
             token_ids,
-            scan_tool_calls=tool_calls,
             stop_ids={self._assistant_end, self._eos},
             think_id=self._think,
             think_end_id=self._think_end,
@@ -928,14 +926,12 @@ class LagunaXS21Renderer(LagunaXS2Renderer):
         *,
         tools: list[ToolSpec] | None = None,
         prompt_ids: list[int] | None = None,
-        tool_calls: bool = True,
     ) -> ParsedResponse:
         # The XS-2.1 template renders reasoning and content verbatim (no
         # newline wrapping), so the parse is verbatim too.
         return parse_laguna_xs2(
             self._tokenizer,
             token_ids,
-            scan_tool_calls=tool_calls,
             stop_ids={self._assistant_end, self._eos},
             think_id=self._think,
             think_end_id=self._think_end,

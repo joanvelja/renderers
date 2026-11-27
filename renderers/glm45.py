@@ -26,7 +26,6 @@ from renderers.base import (
     reject_assistant_in_extension,
     resolve_thinking_retention,
     should_rerender_for_thinking_retention,
-    without_tool_calls,
 )
 from renderers.configs import GLM45RendererConfig
 from renderers.parsing import parse_glm
@@ -284,9 +283,8 @@ class GLM45Renderer:
         *,
         tools: list[ToolSpec] | None = None,
         prompt_ids: list[int] | None = None,
-        tool_calls: bool = True,
     ) -> ParsedResponse:
-        parsed = parse_glm(
+        return parse_glm(
             self._tokenizer,
             token_ids,
             stop_ids={self._endoftext, self._user, self._observation},
@@ -301,7 +299,6 @@ class GLM45Renderer:
             tools=tools,
             thinking_enabled=self.config.enable_thinking,
         )
-        return parsed if tool_calls else without_tool_calls(parsed)
 
     def get_stop_token_ids(self) -> list[int]:
         return [self._endoftext, self._user, self._observation]

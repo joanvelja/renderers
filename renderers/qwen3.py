@@ -315,12 +315,10 @@ class Qwen3Renderer:
         *,
         tools: list[ToolSpec] | None = None,  # noqa: ARG002 — hermes wire format quotes strings, schema not needed
         prompt_ids: list[int] | None = None,
-        tool_calls: bool = True,
     ) -> ParsedResponse:
         return parse_qwen3(
             self._tokenizer,
             token_ids,
-            scan_tool_calls=tool_calls,
             stop_ids={self._im_end, self._endoftext},
             tool_call_id=self._tool_call,
             tool_call_end_id=self._tool_call_end,

@@ -17,7 +17,6 @@ failure) — see ``ToolCallParseStatus`` docstring for the rationale.
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 
 from renderers.base import (
@@ -165,90 +164,6 @@ def _decode(tokenizer, ids: list[int]) -> str:
     return tokenizer.decode(ids, skip_special_tokens=False)
 
 
-# The qwen3 grammar's terminals (``qwen3_config`` in ``vllm/parser/qwen3.py``),
-# lexed leftmost-longest as vLLM's lexer does, so the ">" closing a name is never
-# read inside another terminal.
-_QWEN3_XML_TERMINALS = (
-    "<think>",
-    "</think>",
-    "<tool_call>",
-    "</tool_call>",
-    "<function=",
-    "</function>",
-    "<parameter=",
-    "</parameter>",
-    ">",
-)
-_QWEN3_XML_TERMINAL_RE = re.compile("|".join(map(re.escape, _QWEN3_XML_TERMINALS)))
-# Its transitions from the CONTENT state its tool pass starts in, minus those
-# that leave the state and the content unchanged (a parameter tag in the body).
-# Served with its reasoning parser, the grammar drops a </think> read in CONTENT
-# (qwen3.py:193-198); only without one would it pass through as text
-# (``skip_reasoning_parsing``, abstract_parser.py:156-166).
-_QWEN3_XML_TRANSITIONS: dict[tuple[str, str], str] = {
-    ("CONTENT", "</think>"): "CONTENT",
-    ("CONTENT", "<tool_call>"): "TOOL_PREAMBLE",
-    ("CONTENT", "<function="): "TOOL_NAME",
-    ("TOOL_PREAMBLE", "</tool_call>"): "CONTENT",
-    ("TOOL_PREAMBLE", "<function="): "TOOL_NAME",
-    ("TOOL_NAME", ">"): "TOOL_ARGS",
-    ("TOOL_NAME", "</function>"): "TOOL_BETWEEN",
-    ("TOOL_NAME", "</tool_call>"): "CONTENT",
-    ("TOOL_NAME", "<tool_call>"): "TOOL_PREAMBLE",
-    ("TOOL_NAME", "<function="): "TOOL_NAME",
-    ("TOOL_ARGS", "</function>"): "TOOL_BETWEEN",
-    ("TOOL_ARGS", "<function="): "TOOL_NAME",
-    ("TOOL_BETWEEN", "</tool_call>"): "CONTENT",
-    ("TOOL_BETWEEN", "<tool_call>"): "TOOL_PREAMBLE",
-    ("TOOL_BETWEEN", "<function="): "TOOL_NAME",
-}
-
-
-def _qwen3_xml_content(text: str) -> str:
-    """The text vLLM's qwen3 grammar (``vllm/parser/qwen3.py`` at
-    ``VLLM_CHAT_PARITY``, the ``qwen3_coder`` engine) serves as content when it
-    parses no calls from ``text``: what it reads in its CONTENT state. A
-    terminal with no transition from the state it meets stays in that state,
-    and is text in CONTENT; everything read in a tool state is dropped. So an
-    unclosed name returns to CONTENT at a ``</tool_call>``, while a body runs
-    until its ``</function>`` or a new ``<function=``."""
-    kept: list[str] = []
-    state = "CONTENT"
-    cursor = 0
-    for match in _QWEN3_XML_TERMINAL_RE.finditer(text):
-        next_state = _QWEN3_XML_TRANSITIONS.get((state, match.group()))
-        if state == "CONTENT":
-            kept.append(
-                text[cursor : match.end() if next_state is None else match.start()]
-            )
-        state = next_state or state
-        cursor = match.end()
-    if state == "CONTENT":
-        kept.append(text[cursor:])
-    return "".join(kept)
-
-
-def _without_unnamed_special_tokens(
-    tokenizer, ids: list[int], terminals: tuple[str, ...]
-) -> list[int]:
-    """``ids`` without the special tokens a vLLM parser engine whose grammar
-    names ``terminals`` drops wherever they occur: each of the tokenizer's
-    ``all_special_tokens`` that isn't one of them
-    (``vllm/parser/engine/streaming_parser_engine.py:39-86``, ``:416-417``). A
-    token the tokenizer flags special without listing it there stays. The list
-    depends on the transformers release (Qwen3.5's has 9 tokens under 5.14.1
-    and 17 under 5.20.2), so this matches vLLM only where both run the same
-    transformers."""
-    dropped = {
-        token_id
-        for token, token_id in zip(
-            tokenizer.all_special_tokens, tokenizer.all_special_ids, strict=True
-        )
-        if token not in terminals
-    }
-    return [token for token in ids if token not in dropped]
-
-
 def _reasoning_end_token_index(
     tokenizer, ids: list[int], marker: str = "</think>"
 ) -> int:
@@ -294,12 +209,8 @@ def parse_qwen3(
     tool_call_end_id: int,
     reasoning_end_id: int | None = None,
     prefilled_thinking: bool = False,
-    scan_tool_calls: bool = True,
 ) -> ParsedResponse:
-    """Parse Qwen3 completion tokens. Hermes-style JSON tool calls.
-
-    ``scan_tool_calls=False`` leaves the markup in the content, as a legacy
-    vLLM tool parser serves a reply without tool calls."""
+    """Parse Qwen3 completion tokens. Hermes-style JSON tool calls."""
     ids = _strip_stop_tokens(token_ids, stop_ids)
     boundary = scan_reasoning(
         tokenizer,
@@ -326,7 +237,7 @@ def parse_qwen3(
         )
         scan_start = reasoning_end + 1 if reasoning_end != -1 else 0
 
-    tc_start = _find(ids, tool_call_id, scan_start) if scan_tool_calls else -1
+    tc_start = _find(ids, tool_call_id, scan_start)
     tool_calls: list[ParsedToolCall] = []
     if tc_start != -1:
         content_ids = ids[:tc_start]
@@ -420,7 +331,6 @@ def parse_qwen35(
     tool_call_end_id: int,
     tools: list[ToolSpec] | None = None,
     prefilled_thinking: bool = False,
-    drop_tool_calls: bool = False,
 ) -> ParsedResponse:
     """Parse Qwen3.5 completion tokens. XML-style tool calls, token-level thinking.
 
@@ -433,16 +343,8 @@ def parse_qwen35(
 
     ``prefilled_thinking`` declares whether the generation prompt opened reasoning.
     Direct helper calls default to an unprefilled completion.
-
-    ``drop_tool_calls=True`` parses no calls and keeps the text vLLM's
-    ``qwen3_coder`` engine, served with its reasoning parser, serves without
-    them: the special tokens its grammar doesn't name dropped
-    (``_without_unnamed_special_tokens``), the reasoning split off, and the
-    rest read as ``_qwen3_xml_content``.
     """
     ids = _strip_stop_tokens(token_ids, stop_ids)
-    if drop_tool_calls:
-        ids = _without_unnamed_special_tokens(tokenizer, ids, _QWEN3_XML_TERMINALS)
     boundary = scan_reasoning(
         tokenizer,
         ids,
@@ -471,9 +373,7 @@ def parse_qwen35(
 
     tc_start = _find(ids, tool_call_id)
     tool_calls: list[ParsedToolCall] = []
-    if drop_tool_calls:
-        content_text = _qwen3_xml_content(_decode(tokenizer, ids)).strip()
-    elif tc_start != -1:
+    if tc_start != -1:
         content_text = _decode(tokenizer, ids[:tc_start]).strip()
         tool_calls = _parse_xml_tool_calls(
             tokenizer,
@@ -751,7 +651,6 @@ def parse_hy3(
     arg_value_end_id: int,
     tools: list[ToolSpec] | None = None,
     prefilled_thinking: bool = False,
-    scan_tool_calls: bool = True,
 ) -> ParsedResponse:
     """Parse Hy3 completion tokens.
 
@@ -760,9 +659,6 @@ def parse_hy3(
     the ``<think>`` opener lives in the generation prompt) and a round-trip
     slice that still carries a leading ``<｜hy_Assistant｜>`` opener and a
     full ``<think>…</think>`` block.
-
-    ``scan_tool_calls=False`` leaves the markup in the content, as a legacy
-    vLLM tool parser serves a reply without tool calls.
     """
     ids = _strip_stop_tokens(token_ids, stop_ids)
     boundary = scan_reasoning(
@@ -800,9 +696,7 @@ def parse_hy3(
     # Content ends at the first tool marker — the outer <tool_calls> wrapper
     # or, defensively, a bare <tool_call> the model emitted without it.
     marker_positions = [
-        p
-        for p in (_find(ids, tool_calls_id), _find(ids, tool_call_id))
-        if p != -1 and scan_tool_calls
+        p for p in (_find(ids, tool_calls_id), _find(ids, tool_call_id)) if p != -1
     ]
     tool_calls: list[ParsedToolCall] = []
     if marker_positions:
@@ -954,7 +848,6 @@ def parse_laguna_xs2(
     tools: list[ToolSpec] | None = None,
     strip_newlines: bool = True,
     prefilled_thinking: bool = False,
-    scan_tool_calls: bool = True,
 ) -> ParsedResponse:
     """Parse Laguna-XS.2 / XS-2.1 completion tokens.
 
@@ -974,9 +867,6 @@ def parse_laguna_xs2(
     ``prefilled_thinking`` means the generation prompt already opened
     ``<think>``. Without a sampled ``</think>``, all output is still
     reasoning, including any tool-call-looking text drafted inside it.
-
-    ``scan_tool_calls=False`` leaves the markup in the content, as a legacy
-    vLLM tool parser serves a reply without tool calls.
     """
     ids = _strip_stop_tokens(token_ids, stop_ids)
     boundary = scan_reasoning(
@@ -1005,7 +895,7 @@ def parse_laguna_xs2(
         ids = ids[think_end + 1 :]
         parse_offset = think_end + 1
 
-    tc_start = _find(ids, tool_call_id) if scan_tool_calls else -1
+    tc_start = _find(ids, tool_call_id)
     tool_calls: list[ParsedToolCall] = []
     if tc_start != -1:
         content_text = _segment(ids[:tc_start])
@@ -1129,7 +1019,6 @@ def parse_deepseek_v3(
     tool_call_end_id: int,
     tool_sep_id: int,
     prefilled_thinking: bool = False,
-    scan_tool_calls: bool = True,
 ) -> ParsedResponse:
     """Parse DeepSeek V3 completion tokens.
 
@@ -1143,9 +1032,6 @@ def parse_deepseek_v3(
     last ``<｜tool▁calls▁end｜>``, as vLLM's ``deepseek_v3`` tool parser serves it
     under tool_choice="auto" (``deepseekv3_tool_parser.py:113-119``); a section
     without that closer has no text after it.
-
-    ``scan_tool_calls=False`` leaves the markup in the content, as a legacy
-    vLLM tool parser serves a reply without tool calls.
     """
     ids = _strip_stop_tokens(token_ids, stop_ids)
     boundary = scan_reasoning(
@@ -1170,9 +1056,7 @@ def parse_deepseek_v3(
         _reasoning_end_token_index(tokenizer, ids) if boundary.text is not None else 0
     )
 
-    tc_section_start = (
-        _find(ids, tool_calls_begin_id, reasoning_end) if scan_tool_calls else -1
-    )
+    tc_section_start = _find(ids, tool_calls_begin_id, reasoning_end)
     tool_calls: list[ParsedToolCall] = []
     after_section: list[int] = []
     if tc_section_start != -1:
@@ -1457,12 +1341,8 @@ def parse_minimax(
     tool_call_end_id: int,
     tools: list[ToolSpec] | None = None,
     prefilled_thinking: bool = False,
-    scan_tool_calls: bool = True,
 ) -> ParsedResponse:
-    """Parse MiniMax M2 completion tokens.
-
-    ``scan_tool_calls=False`` leaves the markup in the content, as a legacy
-    vLLM tool-parser pair serves a reply without tool calls."""
+    """Parse MiniMax M2 completion tokens."""
     import re
 
     ids = _strip_stop_tokens(token_ids, stop_ids)
@@ -1493,7 +1373,7 @@ def parse_minimax(
         parse_offset = think_end + 1
     ids = ids[parse_offset:]
 
-    tc_start = _find(ids, tool_call_id) if scan_tool_calls else -1
+    tc_start = _find(ids, tool_call_id)
     tool_calls: list[ParsedToolCall] = []
     if tc_start != -1:
         content_text = _decode(tokenizer, ids[:tc_start]).strip()
@@ -1949,7 +1829,6 @@ def parse_llama_3(
     token_ids: list[int],
     *,
     stop_ids: set[int],
-    scan_tool_calls: bool = True,
 ) -> ParsedResponse:
     """Parse Llama-3 completion tokens.
 
@@ -1968,13 +1847,6 @@ def parse_llama_3(
     dropping the generation prompt include that scaffold; we skip past the
     final ``<|end_header_id|>`` so the body is what we parse. The sampled
     stream in production carries no header, making this a no-op there.
-
-    ``scan_tool_calls=False`` leaves the body as content, as vLLM's legacy
-    ``llama3_json`` parser serves a reply without tool calls, detokenized as
-    its chat path does it under ``tool_choice="none"``: no parser adjusts the
-    request (there is no reasoning parser), so ``skip_special_tokens`` keeps
-    its default and special tokens such as ``<|python_tag|>`` don't reach the
-    content.
     """
     ids = _strip_stop_tokens(token_ids, stop_ids)
 
@@ -1986,9 +1858,6 @@ def parse_llama_3(
         if eh_positions:
             body_start = eh_positions[-1] + 1
     body_ids = ids[body_start:]
-    if not scan_tool_calls:
-        content = tokenizer.decode(body_ids, skip_special_tokens=True).strip()
-        return ParsedResponse(content=content, reasoning_content=None)
     text = _decode(tokenizer, body_ids).strip()
 
     if text.startswith("{") and text.endswith("}"):
@@ -2031,7 +1900,6 @@ def parse_inkling(
     invoke_text_id: int,
     end_message_id: int,
     prefilled_thinking: bool = False,
-    streamed_without_tools: bool = False,
 ) -> ParsedResponse:
     """Parse Inkling completion tokens.
 
@@ -2053,39 +1921,12 @@ def parse_inkling(
     ``token_span`` on each ``ParsedToolCall`` is the half-open slice of the
     stop-stripped stream covering that tool-call segment (from its leading
     ``<|message_model|>`` through the terminating ``<|end_message|>``).
-
-    ``streamed_without_tools`` keeps the content as vLLM's engine streams it
-    to a request without tools, where its tool calls aren't suppressed: until
-    the first non-whitespace text, a whitespace-only token is held back and
-    dropped once a call has opened (``drop_whitespace_only_content_before_tools``).
     """
     ids = _strip_stop_tokens(token_ids, stop_ids)
 
     reasoning_parts: list[str] = []
     content_parts: list[str] = []
     tool_calls: list[ParsedToolCall] = []
-    held: list[str] = []  # whitespace-only tokens before any text (streamed)
-    has_text = False
-
-    def add_content(content_ids: list[int]) -> None:
-        nonlocal has_text
-        if not streamed_without_tools or has_text:
-            content_parts.append(_decode(tokenizer, content_ids))
-            return
-        for k, token_id in enumerate(content_ids):
-            piece = _decode(tokenizer, [token_id])
-            if piece.strip():
-                content_parts.extend(held)
-                content_parts.append(_decode(tokenizer, content_ids[k:]))
-                held.clear()
-                has_text = True
-                return
-            if not tool_calls:
-                held.append(piece)
-
-    def add_call(call: ParsedToolCall) -> None:
-        held.clear()
-        tool_calls.append(call)
 
     if prefilled_thinking and not ids:
         return ParsedResponse(
@@ -2114,7 +1955,7 @@ def parse_inkling(
             invoke = _find(reasoning_ids, invoke_json_id)
             if invoke != -1:
                 reasoning_parts.append(_decode(tokenizer, reasoning_ids[:invoke]))
-                add_call(
+                tool_calls.append(
                     _build_inkling_tool_call(
                         name="",
                         payload=_decode(tokenizer, reasoning_ids[invoke + 1 :]),
@@ -2137,13 +1978,13 @@ def parse_inkling(
                     reasoning_complete=False,
                 )
         elif body[0] == content_text_id:
-            add_content(body[1:])
+            content_parts.append(_decode(tokenizer, body[1:]))
         else:
             marker = _find_any(body, {invoke_json_id, invoke_text_id})
             if marker != -1:
                 name = _decode(tokenizer, body[:marker]).strip()
                 payload = _decode(tokenizer, body[marker + 1 :])
-                add_call(
+                tool_calls.append(
                     _build_inkling_tool_call(
                         name=name,
                         payload=payload,
@@ -2154,13 +1995,12 @@ def parse_inkling(
             else:
                 # No content marker and no invoke marker — treat the decoded
                 # bytes as content rather than dropping them.
-                add_content(body)
+                content_parts.append(_decode(tokenizer, body))
 
         if not terminated:
             break
         pos = em + 1
 
-    content_parts.extend(held)
     return ParsedResponse(
         content="".join(content_parts),
         reasoning_content="".join(reasoning_parts) or None,

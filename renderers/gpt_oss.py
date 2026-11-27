@@ -63,7 +63,6 @@ from renderers.base import (
     resolve_thinking_retention,
     should_rerender_for_thinking_retention,
     trim_to_turn_close,
-    without_tool_calls,
 )
 from renderers.configs import GptOssRendererConfig
 from renderers.parsing import harmony_blocks, parse_gpt_oss
@@ -512,7 +511,6 @@ class GptOssRenderer:
         *,
         tools: list[ToolSpec] | None = None,  # noqa: ARG002 — harmony args land in a JSON object, schema not needed
         prompt_ids: list[int] | None = None,
-        tool_calls: bool = True,
     ) -> ParsedResponse:
         prefix = self._response_prefix(token_ids, prompt_ids)
         if not prefix and (not token_ids or token_ids[0] != self._start):
@@ -541,7 +539,7 @@ class GptOssRenderer:
             if tc.token_span is not None:
                 start, end = tc.token_span
                 tc.token_span = (max(0, start - len(prefix)), end - len(prefix))
-        return parsed if tool_calls else without_tool_calls(parsed)
+        return parsed
 
     def get_stop_token_ids(self) -> list[int]:
         return [self._return, self._call]

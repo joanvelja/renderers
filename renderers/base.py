@@ -1,6 +1,6 @@
 import logging
 from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import (
     TYPE_CHECKING,
@@ -647,13 +647,11 @@ class ParsedResponse:
 
 
 VLLM_CHAT_PARITY = "0.33.0"
-"""The vLLM release each renderer's ``vllm_parsers`` names parsers of, and whose
-chat path ``parse_response(tool_calls=False)`` mirrors under tool_choice="none"
-for every reply the fixture pins; the README states what else holds. With tool
-calls, for the ``deepseek_v3`` tool parser only, the content beside the calls is
-this release's under tool_choice="auto" when every ``<｜tool▁calls▁end｜>`` comes
-after the section's opener: the text before the tool-call section and after its
-last ``<｜tool▁calls▁end｜>``. Which calls are parsed is this release's only for
+"""The vLLM release each renderer's ``vllm_parsers`` names parsers of. For the
+``deepseek_v3`` tool parser only, the content ``parse_response`` keeps beside
+tool calls is this release's under tool_choice="auto" when every
+``<｜tool▁calls▁end｜>`` comes after the section's opener: the text before the
+tool-call section and after its last ``<｜tool▁calls▁end｜>``. Which calls are parsed is this release's only for
 one fenced section (vLLM also parses a later section's calls, and no unfenced
 call). Re-read the declarations and the parser facts below when bumping it."""
 
@@ -698,8 +696,8 @@ _ENGINE_REASONING_PARSER: dict[str, bool] = {
 class VllmParsers:
     """The vLLM parser pair (``--tool-call-parser``, ``--reasoning-parser`` at
     ``VLLM_CHAT_PARITY``) a renderer's format is served with: declared once per
-    renderer (``Renderer.vllm_parsers``), served by whoever runs vLLM for it, and
-    the source of how ``parse_response(tool_calls=False)`` treats tool markup."""
+    renderer (``Renderer.vllm_parsers``) and served by whoever runs vLLM for
+    it."""
 
     tool: str | None
     reasoning: str | None
@@ -737,20 +735,6 @@ class VllmParsers:
         return self.tool == "openai" or self.engine_based
 
 
-def without_tool_calls(parsed: ParsedResponse) -> ParsedResponse:
-    """``parsed`` served without its tool calls, for a format whose vLLM pair
-    drops tool markup and whose parse already keeps the text around the calls."""
-    return replace(parsed, tool_calls=[])
-
-
-def _unpinned(name: str) -> ValueError:
-    return ValueError(
-        f"{name} parses tool calls but pins no vLLM parser pair, so it can't "
-        "parse a reply without tool calls as vLLM's chat path would "
-        f"(vLLM {VLLM_CHAT_PARITY}): configure a model-specific renderer"
-    )
-
-
 class ToolsUnsupportedError(ValueError):
     """Tools offered to a renderer that parses no tool calls, refused by
     ``generate`` before anything is rendered or sampled
@@ -767,15 +751,6 @@ def require_tool_support(renderer: "Renderer") -> None:
             "tools: configure a renderer that parses them (a model-specific one, "
             "or the default one with a tool_parser)"
         )
-
-
-def require_vllm_parsers(renderer: "Renderer") -> None:
-    """Refuse ``tool_calls=False`` for a renderer that parses tool calls but
-    declares no vLLM pair (``DefaultRenderer`` with a ``tool_parser``)."""
-    if getattr(renderer, "vllm_parsers", None) is None and getattr(
-        renderer, "supports_tools", True
-    ):
-        raise _unpinned(type(renderer).__name__)
 
 
 @dataclass
@@ -876,11 +851,9 @@ class Renderer(Protocol):
 
     @property
     def vllm_parsers(self) -> VllmParsers | None:
-        """The vLLM parser pair the format is served with (``VllmParsers``),
-        which ``parse_response(tool_calls=False)`` follows. A checkpoint's entry
-        in ``MODEL_VLLM_PARSERS`` overrides it, so the pair to serve is
-        ``vllm_parsers_for``'s. ``None`` pins none: that parse is then refused,
-        unless the renderer parses no tool calls."""
+        """The vLLM parser pair the format is served with (``VllmParsers``). A
+        checkpoint's entry in ``MODEL_VLLM_PARSERS`` overrides it, so the pair to
+        serve is ``vllm_parsers_for``'s. ``None`` pins none."""
         ...
 
     def render(
@@ -917,7 +890,6 @@ class Renderer(Protocol):
         *,
         tools: list[ToolSpec] | None = None,
         prompt_ids: list[int] | None = None,
-        tool_calls: bool = True,
     ) -> ParsedResponse:
         """Parse completion tokens back into a structured message.
 
@@ -937,16 +909,10 @@ class Renderer(Protocol):
         verbatim. Without ``tools``, parsers fall back to the historical
         ``json.loads``-with-text-fallback behavior.
 
-        ``tool_calls=False`` parses the reply as vLLM's chat path serves it
-        under ``tool_choice="none"`` with tools (the whole reply) and without
-        tools (the streamed reply for an engine-based pair, else the one reply;
-        Muse Glimmer: the whole one): no tool calls, the reasoning split
-        unchanged, and the tool-call markup kept in the content or dropped from
-        it as ``vllm_parsers`` derives (``VllmParsers.drops_tool_markup``).
-        Parity holds for every reply the fixture pins; the README states what
-        else holds. With tool calls, for the ``deepseek_v3`` tool parser only,
-        the content beside the calls is vLLM's under tool_choice="auto" (the
-        whole reply, with the tools) when every ``<｜tool▁calls▁end｜>`` comes
+        Tool calls are parsed from every reply, whether or not ``tools`` is
+        given; a caller that doesn't allow them drops them. For the
+        ``deepseek_v3`` tool parser only, the content beside the calls is
+        vLLM's under tool_choice="auto" (the whole reply, with the tools) when every ``<｜tool▁calls▁end｜>`` comes
         after the section's opener: the text before the tool-call section and
         after its last ``<｜tool▁calls▁end｜>``. Which calls are parsed is
         vLLM's only for one fenced section: vLLM also parses a later section's
@@ -1246,9 +1212,9 @@ MODEL_RENDERER_MAP: dict[str, str] = {
 # ``vllm_parsers_for``). Whether the pair has a reasoning parser also changes the
 # content vLLM serves: with one, the qwen3 grammar drops a </think> read in the
 # content, without one it keeps it (abstract_parser.py:156-166). A qwen3_coder
-# renderer's parse without tool calls assumes a reasoning parser
-# (``parse_qwen35``), so an entry without one is refused for it
-# (``vllm_parsers_for``). The other renderers parse alike under either pair.
+# renderer's parse (``parse_qwen35``) splits the reasoning at that </think>, so
+# it assumes a reasoning parser, and an entry without one is refused for it
+# (``vllm_parsers_for``).
 MODEL_VLLM_PARSERS: dict[str, VllmParsers] = {
     # Non-thinking checkpoints: they never open a think block.
     "Qwen/Qwen3-4B-Instruct-2507": VllmParsers("hermes", None),
@@ -1750,29 +1716,13 @@ def vllm_parsers_for(
         )
         raise ValueError(
             f"MODEL_VLLM_PARSERS[{model_name!r}] = {served} drops the reasoning "
-            f"parser of renderer {name!r} ({pair}), which its parse without tool "
-            "calls assumes (parse_qwen35, the parse of renderers "
-            f"{', '.join(assuming)}): without one, vLLM's qwen3_coder engine "
-            "keeps a </think> in the content that parse_qwen35 drops. Serve it "
-            "with a reasoning parser"
+            f"parser of renderer {name!r} ({pair}), which its parse assumes "
+            f"(parse_qwen35, the parse of renderers {', '.join(assuming)}): "
+            "without one, vLLM's qwen3_coder engine keeps a </think> in the "
+            "content that parse_qwen35 splits the reasoning at. Serve it with a "
+            "reasoning parser"
         )
     return served
-
-
-def require_vllm_parsers_for(config: "RendererConfig | None", model_name: str) -> None:
-    """``require_vllm_parsers`` for the renderer ``config`` builds for
-    ``model_name``, before it is built."""
-    from renderers.configs import AutoRendererConfig, DefaultRendererConfig
-
-    if vllm_parsers_for(config, model_name) is not None:
-        return
-    if (
-        config is None
-        or isinstance(config, AutoRendererConfig)
-        or (isinstance(config, DefaultRendererConfig) and config.tool_parser is None)
-    ):
-        return  # DefaultRenderer without a tool parser: nothing is a call
-    raise _unpinned(f"renderer {config.name!r}")
 
 
 def template_field_names(config: "RendererConfig") -> frozenset[str]:

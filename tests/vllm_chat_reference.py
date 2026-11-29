@@ -6,7 +6,7 @@ Two steps, from the repo root. The replies come from this project's environment,
 so they are the ones the tests build:
 ``uv run python tests/vllm_chat_reference.py replies replies.json``. vLLM then
 serves them where it imports (Linux):
-``uv run --no-project --with vllm==0.33.0 --with-editable . python
+``uv run --no-project --with vllm==0.34.0 --with-editable . python
 tests/vllm_chat_reference.py serve replies.json``. The fixture records the vLLM
 release that served it, which ``test_roundtrip.py`` requires to be
 ``VLLM_CHAT_PARITY``.
@@ -14,8 +14,8 @@ release that served it, which ``test_roundtrip.py`` requires to be
 Each reply goes through vLLM's own parser stack as ``chat_completion/serving.py``
 drives it, with the pair its model is served with (``vllm_parsers_for``), the
 tools and ``tool_choice="auto"``, whole: the request adjusted as for any
-tool_choice but "none" (``online_renderer.py:850-855``), the parser given the
-prompt, the reply parsed (``serving.py:1014-1020``) and its message fields
+tool_choice but "none" (``online_renderer.py:863-868``), the parser given the
+prompt, the reply parsed (``serving.py:1025-1031``) and its message fields
 assembled (``message_assembly.py:53-62``), tool calls kept. Its output is
 detokenized by vLLM's own v1 detokenizer (``IncrementalDetokenizer``, primed with
 the prompt, the stop token excluded), fast or slow as the tokenizer is.
@@ -168,7 +168,7 @@ def _serve(tok, model, pair, prompt_ids, ids, stop_ids, *, ctk):
             tok, request.tools, chat_template_kwargs=template_kwargs, model_config=None
         )
 
-    # A tool_choice but "none" adjusts the request (online_renderer.py:850-875).
+    # A tool_choice but "none" adjusts the request (online_renderer.py:863-888).
     # The prompt it is given there first (set_prompt_token_ids) only matters to
     # the parse, not to the request.
     request = parser().adjust_request(request=request) or request

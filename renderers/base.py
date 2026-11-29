@@ -646,7 +646,7 @@ class ParsedResponse:
     """
 
 
-VLLM_CHAT_PARITY = "0.33.0"
+VLLM_CHAT_PARITY = "0.34.0"
 """The vLLM release each renderer's ``vllm_parsers`` names parsers of. For the
 ``deepseek_v3`` tool parser only, the content ``parse_response`` keeps beside
 tool calls is this release's under tool_choice="auto" when every
@@ -668,7 +668,7 @@ _ENGINE_TOOL_PARSER: dict[str, bool] = {
     "hy_v3": False,
     "inkling": True,
     "kimi_k2": True,
-    "llama3_json": False,
+    "llama3_json": True,
     "minimax_m2": True,
     "muse_glimmer": False,
     "openai": False,
@@ -716,7 +716,7 @@ class VllmParsers:
     @property
     def engine_based(self) -> bool:
         """Whether vLLM parses with one engine for both parsers
-        (``abstract_parser.py:152-155``): neither is a legacy parser."""
+        (``abstract_parser.py:156-159``): neither is a legacy parser."""
         return (self.tool is None or _ENGINE_TOOL_PARSER[self.tool]) and (
             self.reasoning is None or _ENGINE_REASONING_PARSER[self.reasoning]
         )
@@ -727,9 +727,9 @@ class VllmParsers:
         content when it parses no calls from it (``tool_choice="none"``, which a
         request without tools defaults to). Harmony drops tool messages; an
         engine-based pair runs its engine and drops the tool events
-        (``abstract_parser.py:401-404``), keeping the text around the blocks. A
+        (``abstract_parser.py:411-414``), keeping the text around the blocks. A
         legacy tool parser hands the reasoning parser's content on whole
-        (``:405``), and without a tool parser nothing is a call (``:398-399``)."""
+        (``:415``), and without a tool parser nothing is a call (``:408-409``)."""
         if self.tool is None:
             return False
         return self.tool == "openai" or self.engine_based
@@ -1204,14 +1204,14 @@ MODEL_RENDERER_MAP: dict[str, str] = {
 # The vLLM parser pair of a mapped checkpoint served differently from its
 # renderer's format (``Renderer.vllm_parsers``); ``vllm_parsers_for`` reads it.
 # vLLM's qwen3 and kimi_k2 reasoning parsers start in reasoning unless the request
-# turns thinking off (vllm/parser/qwen3.py:318, kimi_k2.py:163-167) or, for qwen3,
-# the prompt's own turn closes reasoning (parser/engine/parser_engine.py:235-245),
+# turns thinking off (vllm/parser/qwen3.py:359, kimi_k2.py:163-167) or, for qwen3,
+# the prompt's own turn closes reasoning (parser/engine/parser_engine.py:247-257),
 # so a checkpoint whose default reply opens no think block, behind a prompt that
 # closes none, is served without one: under it, that reply is all reasoning and
 # its content null. The tool parser stays the format's (checked in
 # ``vllm_parsers_for``). Whether the pair has a reasoning parser also changes the
 # content vLLM serves: with one, the qwen3 grammar drops a </think> read in the
-# content, without one it keeps it (abstract_parser.py:156-166). A qwen3_coder
+# content, without one it keeps it (abstract_parser.py:166-176). A qwen3_coder
 # renderer's parse (``parse_qwen35``) splits the reasoning at that </think>, so
 # it assumes a reasoning parser, and an entry without one is refused for it
 # (``vllm_parsers_for``).

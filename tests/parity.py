@@ -234,6 +234,7 @@ MODEL_CATALOG = (
     # DeepSeek V4 ships a Python encoder instead of a Jinja chat template.
     # tests/reference_rendering.py supplies its independent reference oracle.
     _model("deepseek-ai/DeepSeek-V4-Flash-0731", bridge=True),
+    _model("deepseek-ai/DeepSeek-V4.1-Flash", bridge=True),
     _model(
         "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
         bridge=True,

@@ -24,6 +24,7 @@ def _gemma4():
 
 
 def test_all_instruction_checkpoints_are_registered_as_image_renderers():
+    assert MODEL_RENDERER_MAP["google/gemma-4-12B-it"] == "gemma4"
     for model in _MODELS:
         assert MODEL_RENDERER_MAP[model] == "gemma4"
         assert MULTIMODAL_MODELS[model] == {"image"}
@@ -38,6 +39,15 @@ def test_disabled_thinking_prefill_tracks_template_revision(monkeypatch):
         skip_special_tokens=False,
     )
     assert current_text.endswith("<|channel>thought\n<channel|>")
+
+    monkeypatch.setattr(tokenizer, "name_or_path", "google/gemma-4-12B-it")
+    monkeypatch.setattr(tokenizer, "chat_template", "")
+    dense_12b_renderer = Gemma4Renderer(tokenizer)
+    dense_12b_text = tokenizer.decode(
+        dense_12b_renderer.render_ids(messages, add_generation_prompt=True),
+        skip_special_tokens=False,
+    )
+    assert dense_12b_text.endswith("<|channel>thought\n<channel|>")
 
     # E2B/E4B use the otherwise-identical earlier template revision, which
     # stops at the model role opener when thinking is disabled.

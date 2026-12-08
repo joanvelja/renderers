@@ -22,7 +22,7 @@ for _case in MODEL_CATALOG:
     _CASES.setdefault(_case.resolved_renderer, _case.model)
 
 _GLM = {"glm-4.5", "glm-5", "glm-5.1", "glm-5.3", "glm-5.3-flash"}
-_REOPENING_TAGS = _GLM | {"deepseek-v4"}
+_REOPENING_TAGS = _GLM | {"deepseek-v4", "deepseek-v4.1"}
 
 
 @lru_cache(None)

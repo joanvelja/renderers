@@ -10,6 +10,7 @@ from pydantic import TypeAdapter, ValidationError
 from renderers import (
     AutoRendererConfig,
     BaseRendererConfig,
+    DeepSeekV41RendererConfig,
     DefaultRendererConfig,
     Gemma4RendererConfig,
     GLM5RendererConfig,
@@ -346,6 +347,29 @@ def test_thinking_retention_conflict_raises(config_cls, kwargs):
 )
 def test_thinking_retention_consistent_pairs_are_accepted(config_cls, kwargs):
     config_cls(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("repo_id", "expected_renderer", "expected_config_cls"),
+    [
+        ("google/gemma-4-12B-it", "gemma4", Gemma4RendererConfig),
+        ("deepseek-ai/DeepSeek-V4.1-Flash", "deepseek-v4.1", DeepSeekV41RendererConfig),
+        (
+            "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "deepseek-v4.1",
+            DeepSeekV41RendererConfig,
+        ),
+    ],
+)
+def test_model_renderer_map_registers_gemma4_12b_and_deepseek_v41(
+    repo_id, expected_renderer, expected_config_cls
+):
+    assert base.MODEL_RENDERER_MAP[repo_id] == expected_renderer
+    resolved = base._resolve_renderer_config(
+        SimpleNamespace(name_or_path=repo_id),
+        AutoRendererConfig(),
+    )
+    assert isinstance(resolved, expected_config_cls)
 
 
 def test_default_renderer_rejects_explicit_retention():

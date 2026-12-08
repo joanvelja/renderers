@@ -1020,10 +1020,11 @@ MODEL_RENDERER_MAP: dict[str, str] = {
     "Qwen/Qwen3-VL-30B-A3B-Instruct": "qwen3-vl",
     # Gemma 4 instruction checkpoints share Google's canonical turn/tool
     # grammar and dynamic Gemma4Processor image expansion. E2B/E4B omit the
-    # disabled-thinking empty-channel prefill used by the 26B/31B revision;
+    # disabled-thinking empty-channel prefill used by the 12B/26B/31B revision;
     # Gemma4Renderer detects that small template variant per tokenizer.
     "google/gemma-4-E2B-it": "gemma4",
     "google/gemma-4-E4B-it": "gemma4",
+    "google/gemma-4-12B-it": "gemma4",
     "google/gemma-4-26B-A4B-it": "gemma4",
     "google/gemma-4-31B-it": "gemma4",
     # GLM-5 family (GLM-4.7 reuses the GLM-5 template).
@@ -1050,6 +1051,9 @@ MODEL_RENDERER_MAP: dict[str, str] = {
     # DeepSeek V4 Flash 0731 uses the repository's Python DSML encoder (the
     # tokenizer intentionally ships no Jinja chat_template).
     "deepseek-ai/DeepSeek-V4-Flash-0731": "deepseek-v4",
+    # DeepSeek V4.1 Flash checkpoints share V4.1's numeric-budget DSML encoder.
+    "deepseek-ai/DeepSeek-V4.1-Flash": "deepseek-v4.1",
+    "deepseek-ai/DeepSeek-V4.1-Flash-1017": "deepseek-v4.1",
     # Kimi K2 (K2.5 and K2.6 share the K2.5 template, distinct from K2).
     "moonshotai/Kimi-K2-Instruct": "kimi-k2",
     "moonshotai/Kimi-K2.5": "kimi-k2.5",

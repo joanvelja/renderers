@@ -51,19 +51,29 @@ def test_disabled_thinking_prefill_tracks_template_revision(monkeypatch):
     assert earlier_text.endswith("<|turn>model\n")
 
 
-def test_preserve_thinking_controls_derived_retention_and_rejects_conflicts():
+def test_enable_thinking_controls_derived_retention_and_rejects_conflicts():
     tokenizer, _ = _gemma4()
+    disabled = Gemma4Renderer(tokenizer, Gemma4RendererConfig(enable_thinking=False))
+    assert disabled.effective_thinking_retention == "all"
+
+    enabled = Gemma4Renderer(tokenizer, Gemma4RendererConfig(enable_thinking=True))
+    assert enabled.effective_thinking_retention == "tool_cycle"
+
+    # preserve_thinking widens only the tool-call gate; the bridge policy follows enable_thinking.
     preserved = Gemma4Renderer(
         tokenizer,
         Gemma4RendererConfig(enable_thinking=True, preserve_thinking=True),
     )
-    assert preserved.effective_thinking_retention == "all"
+    assert preserved.effective_thinking_retention == "tool_cycle"
 
-    with pytest.raises(ValueError, match="preserve_thinking=True implies"):
-        Gemma4RendererConfig(
-            preserve_thinking=True,
-            thinking_retention="tool_cycle",
-        )
+    # Narrowing the bridge policy is always safe; widening it with thinking on is not.
+    conservative = Gemma4Renderer(
+        tokenizer,
+        Gemma4RendererConfig(enable_thinking=False, thinking_retention="tool_cycle"),
+    )
+    assert conservative.effective_thinking_retention == "tool_cycle"
+    with pytest.raises(ValueError, match="enable_thinking=True implies"):
+        Gemma4RendererConfig(enable_thinking=True, thinking_retention="all")
 
 
 @pytest.mark.parametrize(
@@ -476,6 +486,284 @@ def test_legacy_assistant_tool_responses_preserve_mask_contract():
     for index, message_index in enumerate(rendered.message_indices):
         if message_index == 1:
             assert rendered.is_content[index] == rendered.sampled_mask[index]
+
+
+def test_bridge_across_user_turn_is_exact_with_thinking_off():
+    tokenizer, _ = _gemma4()
+    renderer = Gemma4Renderer(tokenizer, Gemma4RendererConfig(enable_thinking=False))
+    first = [{"role": "user", "content": "A"}]
+    assistant = {"role": "assistant", "content": "B"}
+    next_turn = [{"role": "user", "content": "C"}]
+
+    previous_prompt_ids = renderer.render_ids(first, add_generation_prompt=True)
+    previous_full_ids = renderer.render_ids(first + [assistant])
+    previous_completion_ids = previous_full_ids[len(previous_prompt_ids) :]
+
+    bridged = renderer.bridge_to_next_turn(
+        previous_prompt_ids,
+        previous_completion_ids,
+        next_turn,
+    )
+    assert bridged is not None
+    assert bridged.token_ids == renderer.render_ids(
+        first + [assistant] + next_turn,
+        add_generation_prompt=True,
+    )
+
+
+@pytest.mark.parametrize("preserve_thinking", [False, True])
+def test_bridge_drops_thinking_at_new_user_turn(preserve_thinking):
+    """With thinking on, the template strips a non-tool-call turn's reasoning once a
+    later user query exists, so the sampled stream cannot be extended in place."""
+    tokenizer, _ = _gemma4()
+    renderer = Gemma4Renderer(
+        tokenizer,
+        Gemma4RendererConfig(enable_thinking=True, preserve_thinking=preserve_thinking),
+    )
+    first = [{"role": "user", "content": "A"}]
+    assistant = {"role": "assistant", "content": "B", "reasoning_content": "why B"}
+    next_turn = [{"role": "user", "content": "C"}]
+
+    previous_prompt_ids = renderer.render_ids(first, add_generation_prompt=True)
+    previous_full_ids = renderer.render_ids(first + [assistant])
+    previous_completion_ids = previous_full_ids[len(previous_prompt_ids) :]
+    assert "why B" in tokenizer.decode(previous_completion_ids)
+
+    rerendered = renderer.render_ids(
+        first + [assistant] + next_turn, add_generation_prompt=True
+    )
+    assert "why B" not in tokenizer.decode(rerendered)
+    assert (
+        renderer.bridge_to_next_turn(
+            previous_prompt_ids,
+            previous_completion_ids,
+            next_turn,
+        )
+        is None
+    )
+
+
+_WEATHER_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "weather",
+            "description": "Look up the weather.",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+    }
+]
+
+
+def _weather_call(index: int, cities: list[str], content: str, reasoning: str | None):
+    """Assistant turn ``index``: one ``weather`` call per city, in order."""
+    return {
+        "role": "assistant",
+        "reasoning_content": reasoning,
+        "content": content,
+        "tool_calls": [
+            {
+                "id": f"call-{index}-{k}",
+                "type": "function",
+                "function": {"name": "weather", "arguments": {"city": city}},
+            }
+            for k, city in enumerate(cities)
+        ],
+    }
+
+
+def _weather_responses(index: int, cities: list[str]):
+    """The tool responses to ``_weather_call(index, cities, ...)``, in call order."""
+    return [
+        {
+            "role": "tool",
+            "tool_call_id": f"call-{index}-{k}",
+            "content": f'{{"temperature": {20 + k}}}',
+        }
+        for k in range(len(cities))
+    ]
+
+
+@pytest.mark.parametrize("enable_thinking", [False, True])
+@pytest.mark.parametrize("cycles", [1, 2])
+@pytest.mark.parametrize("calls", [1, 2])
+def test_content_before_tool_call_rerenders_as_sampled(enable_thinking, cycles, calls):
+    """Visible content on a tool-calling turn precedes all its calls in the stream.
+
+    Generation halts at ``<|tool_response>`` right after the calls, so a
+    sampled ``[thought] prose <|tool_call>A<tool_call|>[<|tool_call>B<tool_call|>]``
+    turn can only carry its prose before its calls. Re-rendering the parsed
+    messages must reproduce that stream byte for byte, across one and two tool
+    cycles of one or two calls each: the open turn, the bridged prompt once its
+    responses land, and the completed episode.
+    """
+    tokenizer, _ = _gemma4()
+    renderer = Gemma4Renderer(
+        tokenizer, Gemma4RendererConfig(enable_thinking=enable_thinking)
+    )
+
+    def encode(text: str) -> list[int]:
+        return tokenizer.encode(text, add_special_tokens=False)
+
+    user = {"role": "user", "content": "Weather in Berlin, Paris, Rome and Oslo?"}
+    stream = renderer.render_ids(
+        [user], tools=_WEATHER_TOOLS, add_generation_prompt=True
+    )
+    messages = [user]
+    turns = [["Berlin", "Paris"], ["Rome", "Oslo"]]
+    for index, turn_cities in enumerate(turns[:cycles]):
+        cities = turn_cities[:calls]
+        thought = ""
+        if enable_thinking:
+            # The first turn samples its own opener; after a tool response the
+            # bridged prompt already ends with ``<|channel>thought\n``.
+            opener = "<|channel>thought\n" if index == 0 else ""
+            thought = f"{opener}Need {' and '.join(cities)}.\n<channel|>"
+        prose = f"Checking {' and '.join(cities)}."
+        completion = encode(
+            thought
+            + prose
+            + "".join(
+                f'<|tool_call>call:weather{{city:<|"|>{city}<|"|>}}<tool_call|>'
+                for city in cities
+            )
+            + "<|tool_response>"
+        )
+        parsed = renderer.parse_response(
+            completion, tools=_WEATHER_TOOLS, prompt_ids=stream
+        )
+        assert parsed.content == prose
+        assert [(call.name, call.arguments) for call in parsed.tool_calls] == [
+            ("weather", {"city": city}) for city in cities
+        ]
+        assert parsed.reasoning_content == (
+            f"Need {' and '.join(cities)}." if enable_thinking else None
+        )
+        turn = _weather_call(index, cities, parsed.content, parsed.reasoning_content)
+        assert renderer.render_ids([*messages, turn], tools=_WEATHER_TOOLS) == (
+            stream + completion
+        )
+
+        responses = _weather_responses(index, cities)
+        bridged = renderer.bridge_to_next_turn(
+            stream, completion, responses, tools=_WEATHER_TOOLS
+        )
+        assert bridged is not None
+        assert bridged.token_ids[: len(stream) + len(completion)] == stream + completion
+        messages += [turn, *responses]
+        assert bridged.token_ids == renderer.render_ids(
+            messages, tools=_WEATHER_TOOLS, add_generation_prompt=True
+        )
+        stream = list(bridged.token_ids)
+
+    final_thought = "Done.\n<channel|>" if enable_thinking else ""
+    final = encode(f"{final_thought}All checked.") + [renderer._turn_end]
+    parsed_final = renderer.parse_response(
+        final, tools=_WEATHER_TOOLS, prompt_ids=stream
+    )
+    messages.append(
+        {
+            "role": "assistant",
+            "reasoning_content": parsed_final.reasoning_content,
+            "content": parsed_final.content,
+        }
+    )
+    stream += final
+
+    rerendered = renderer.render_ids(messages, tools=_WEATHER_TOOLS)
+    assert rerendered == stream + encode("\n")
+
+
+@pytest.mark.parametrize("enable_thinking", [False, True])
+def test_bridge_after_tool_response_matches_rerender_with_pre_call_content(
+    enable_thinking,
+):
+    """Mid-episode state: a tool-calling turn with prose, its response landed.
+
+    The bridged prompt and a full re-render with a generation prompt must
+    agree, which requires the turn to stay open after the responses.
+    """
+    tokenizer, _ = _gemma4()
+    renderer = Gemma4Renderer(
+        tokenizer, Gemma4RendererConfig(enable_thinking=enable_thinking)
+    )
+    user = {"role": "user", "content": "Weather in Berlin?"}
+    reasoning = "Need Berlin." if enable_thinking else None
+    call = _weather_call(0, ["Berlin"], "Checking Berlin.", reasoning)
+    responses = _weather_responses(0, ["Berlin"])
+
+    prompt = renderer.render_ids(
+        [user], tools=_WEATHER_TOOLS, add_generation_prompt=True
+    )
+    full = renderer.render_ids(
+        [user, call], tools=_WEATHER_TOOLS, add_generation_prompt=True
+    )
+    assert full[: len(prompt)] == prompt
+    completion = full[len(prompt) :]
+    assert completion[-1] == renderer._tool_response_start
+
+    bridged = renderer.bridge_to_next_turn(
+        prompt, completion, responses, tools=_WEATHER_TOOLS
+    )
+    assert bridged is not None
+    assert bridged.token_ids == renderer.render_ids(
+        [user, call, *responses], tools=_WEATHER_TOOLS, add_generation_prompt=True
+    )
+
+
+@pytest.mark.parametrize("calls", [1, 2])
+def test_content_before_tool_call_is_a_documented_template_deviation(calls):
+    """Pins the stock template's placement so a change to it is noticed.
+
+    Google's template renders a tool-calling message's content after its calls
+    and the folded tool responses, then closes the turn (HF discussion #115).
+    When the model samples prose before a call, the stream has it there, and
+    the trainer needs re-render and bridge byte-identical to that stream, so
+    the renderer keeps the prose before the calls and leaves the turn open
+    after the responses. With a later assistant message the turn close is
+    absent in both, so only the prose moves; mid-episode the template also
+    emits a ``<turn|>`` that the renderer omits.
+    """
+    tokenizer, _ = _gemma4()
+    renderer = Gemma4Renderer(tokenizer, Gemma4RendererConfig(enable_thinking=True))
+    prose = "Checking the weather."
+    cities = ["Berlin", "Paris"][:calls]
+    user = {"role": "user", "content": "Weather in Berlin and Paris?"}
+    call = _weather_call(0, cities, prose, "Need the weather.")
+    responses = _weather_responses(0, cities)
+    final = {"role": "assistant", "reasoning_content": "Done.", "content": "20 C."}
+
+    def template(messages):
+        return tokenizer.apply_chat_template(
+            messages, tools=_WEATHER_TOOLS, tokenize=False, enable_thinking=True
+        )
+
+    def ours(messages):
+        return tokenizer.decode(renderer.render_ids(messages, tools=_WEATHER_TOOLS))
+
+    completed = [user, call, *responses, final]
+    assert template(completed).rindex("<tool_response|>") < template(completed).index(
+        prose
+    )
+    rendered = ours(completed)
+    assert rendered.count("<|tool_call>") == calls
+    assert (
+        rendered.index("<channel|>")
+        < rendered.index(prose)
+        < rendered.index("<|tool_call>")
+    )
+    assert rendered.replace(prose, "") == template(completed).replace(prose, "")
+
+    mid_episode = [user, call, *responses]
+    assert template(mid_episode).endswith(f"<tool_response|>{prose}<turn|>\n")
+    assert ours(mid_episode).endswith("<tool_response|>")
+    assert ours(mid_episode).replace(prose, "") + f"{prose}<turn|>\n" == template(
+        mid_episode
+    )
 
 
 def teardown_module():

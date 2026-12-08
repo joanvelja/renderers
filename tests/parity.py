@@ -798,6 +798,15 @@ def scenario_is_valid(
 ) -> bool:
     if scenario.id in case.excluded_scenarios:
         return False
+    # Gemma 4's template renders a tool-calling message's content after its
+    # calls and folded responses (HF discussion #115). When the model samples
+    # prose before a call, the renderer keeps that sampled order and leaves a
+    # trailing tool cycle open; test_gemma4.py pins the deviation directly.
+    if case.resolved_renderer == "gemma4" and scenario.id in {
+        "tool-call-content",
+        "multiple-tool-calls-content",
+    }:
+        return False
     if (
         scenario.only_renderers
         and case.resolved_renderer not in scenario.only_renderers

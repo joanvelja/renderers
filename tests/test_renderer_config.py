@@ -11,6 +11,7 @@ from renderers import (
     AutoRendererConfig,
     BaseRendererConfig,
     DefaultRendererConfig,
+    Gemma4RendererConfig,
     GLM5RendererConfig,
     GLM53RendererConfig,
     GptOssRendererConfig,
@@ -276,6 +277,10 @@ def test_create_renderer_default_argument_is_auto():
             GptOssRendererConfig,
             {"auto_drop_analysis": True, "thinking_retention": "all"},
         ),
+        (
+            Gemma4RendererConfig,
+            {"enable_thinking": True, "thinking_retention": "all"},
+        ),
     ],
 )
 def test_thinking_retention_conflict_raises(config_cls, kwargs):
@@ -320,6 +325,22 @@ def test_thinking_retention_conflict_raises(config_cls, kwargs):
         (
             GptOssRendererConfig,
             {"auto_drop_analysis": True, "thinking_retention": "tool_cycle"},
+        ),
+        (
+            Gemma4RendererConfig,
+            {"enable_thinking": False, "thinking_retention": "all"},
+        ),
+        (
+            Gemma4RendererConfig,
+            {"enable_thinking": False, "thinking_retention": "tool_cycle"},
+        ),
+        (
+            Gemma4RendererConfig,
+            {
+                "enable_thinking": True,
+                "preserve_thinking": True,
+                "thinking_retention": "tool_cycle",
+            },
         ),
     ],
 )

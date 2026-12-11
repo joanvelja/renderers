@@ -13,7 +13,7 @@ import json
 import logging
 import math
 from collections.abc import Mapping
-from itertools import islice, pairwise
+from itertools import pairwise
 from typing import Any, cast
 
 import httpx
@@ -203,6 +203,8 @@ def _decode_compact_logprobs(
     if len(raw) != count * 8:
         raise MalformedGenerateResponseError("Invalid compact logprob buffer length")
     ids = np.frombuffer(raw, dtype="<u4", count=count)
+    if (ids > np.iinfo(np.int32).max).any():
+        raise MalformedGenerateResponseError("Compact token ids must fit int32")
     values = np.frombuffer(raw, dtype="<f4", count=count, offset=count * 4)
     if not np.isfinite(values).all() or (values > 1e-6).any():
         raise MalformedGenerateResponseError("Invalid compact logprob values")
@@ -214,7 +216,8 @@ def _sampler_support(
 ) -> dict[str, Any]:
     """The sampler's per-token support in CSR form: completion token ``i`` owns ``counts[i]`` entries of
     the flat ``ids`` (and ``logprobs``, the sampler's logprob of each id). ``replayed`` rows are the exact
-    set the token was sampled from; other rows are a head of the sampler's distribution."""
+    set the token was sampled from; other rows are a head of the sampler's distribution, or its i.i.d.
+    draws with repeats kept when the server flags compact ``samples``."""
     return {
         "ids": ids.astype(np.int32, copy=False),
         "counts": counts.astype(np.int32, copy=False),
@@ -266,6 +269,10 @@ def _parse_replayed_support(
     """A replayed request's sampled logprobs and support: the recorded sampling mask with the sampler's
     logprob of every kept id, which must normalize over it."""
     ids, values, offsets, _ = _decode_compact_logprobs(choice, completion_ids)
+    if choice["compact_logprobs"].get("samples") is True:
+        raise MalformedGenerateResponseError(
+            "Compact sampler draws cannot come with a recorded sampling mask"
+        )
     mask = choice.get("sampling_mask")
     if not isinstance(mask, Mapping):
         raise MalformedGenerateResponseError("Invalid packed sampling mask")
@@ -307,35 +314,154 @@ def _parse_mask_support(
     )
 
 
-def _parse_compact_logprobs(
+def _parse_compact_support(
     choice: Mapping[str, Any], completion_ids: list[int], k: int | None
-) -> tuple[np.ndarray, list[list[int]] | None, list[list[float]] | None]:
-    ids, values, offsets, num_top = _decode_compact_logprobs(choice, completion_ids)
-    sampled = []
-    top_ids: list[list[int]] = []
-    top_logprobs: list[list[float]] = []
-    for token_id, start, end in zip(completion_ids, offsets, offsets[1:]):
-        # FlatLogprobs can repeat the sampled ID. Match vLLM's dict order/value semantics.
-        items = list(zip(ids[start:end].tolist(), values[start:end].tolist()))
-        row = dict(items)
-        if any(row[i] != p for i, p in items):
-            raise MalformedGenerateResponseError("Repeated compact logprobs disagree")
-        if token_id not in row or row[token_id] == VLLM_LOGPROB_SENTINEL:
+) -> tuple[np.ndarray, dict[str, Any] | None]:
+    """Decode compact logprobs directly into sampled float32 logprobs and CSR ``sampler_support``."""
+    ids_u32, values_le, offsets, num_top = _decode_compact_logprobs(
+        choice, completion_ids
+    )
+    samples = choice["compact_logprobs"].get("samples") is True
+    n_tokens = len(completion_ids)
+    if n_tokens == 0:
+        empty_f32 = np.empty(0, dtype=np.float32)
+        if k is None:
+            return empty_f32, None
+        empty_i32 = np.empty(0, dtype=np.int32)
+        return empty_f32, _sampler_support(
+            empty_i32, empty_i32, empty_f32, replayed=False
+        )
+    if any(
+        type(t) is not int or t < 0 or t > np.iinfo(np.int32).max
+        for t in completion_ids
+    ):
+        raise MalformedGenerateResponseError("Missing compact sampled-token evidence")
+
+    ids = ids_u32.view("<i4").astype(np.int32, copy=False)
+    values = values_le.astype(np.float32, copy=False)
+    comp = np.asarray(completion_ids, dtype=np.int32)
+    offs = np.asarray(offsets, dtype=np.int64)
+    counts = np.diff(offs)
+
+    # FlatLogprobs can repeat the sampled ID; duplicate entries within a row must agree.
+    if len(ids) == n_tokens:
+        if (ids != comp).any() or (values == VLLM_LOGPROB_SENTINEL).any():
             raise MalformedGenerateResponseError(
                 "Missing compact sampled-token evidence"
             )
-        sampled.append(row[token_id])
-        if k is not None:
-            head = dict(islice(row.items(), max(num_top, 1)))
-            selected_ids, selected_logprobs = _select_sampler_head(
-                head, token_id, row[token_id], k
+        sampled = values
+        row_idx = np.arange(n_tokens, dtype=np.int64)
+        uniq_pos = row_idx
+    else:
+        row_idx = np.repeat(np.arange(n_tokens, dtype=np.int64), counts)
+        order = np.argsort((row_idx << 32) | ids.astype(np.int64), kind="stable")
+        s_rows, s_ids, s_vals = row_idx[order], ids[order], values[order]
+        dup = (s_rows[1:] == s_rows[:-1]) & (s_ids[1:] == s_ids[:-1])
+        if (dup & (s_vals[1:] != s_vals[:-1])).any():
+            raise MalformedGenerateResponseError("Repeated compact logprobs disagree")
+        matches = ids == comp[row_idx]
+        match_counts = np.add.reduceat(matches, offs[:-1])
+        if (match_counts == 0).any():
+            raise MalformedGenerateResponseError(
+                "Missing compact sampled-token evidence"
             )
-            top_ids.append(selected_ids)
-            top_logprobs.append(selected_logprobs)
+        first_match = np.flatnonzero(matches)[np.r_[0, np.cumsum(match_counts)[:-1]]]
+        sampled = values[first_match]
+        if (sampled == VLLM_LOGPROB_SENTINEL).any():
+            raise MalformedGenerateResponseError(
+                "Missing compact sampled-token evidence"
+            )
+        uniq_pos = order[np.r_[True, ~dup]]
+
+    if samples:
+        # Rows of i.i.d. sampler draws: the sampled token, then the draws with repeats kept.
+        if (
+            (ids[offs[:-1]] != comp).any()
+            or (counts < 2).any()
+            or (values == VLLM_LOGPROB_SENTINEL).any()
+        ):
+            raise MalformedGenerateResponseError("Invalid compact sampler draws")
+        if k is None:
+            return sampled, None
+        keep_draws = np.ones(len(ids), dtype=bool)
+        keep_draws[offs[:-1]] = False
+        return sampled, _sampler_support(
+            ids[keep_draws],
+            (counts - 1).astype(np.int32),
+            values[keep_draws],
+            replayed=False,
+        )
+
+    if k is None:
+        return sampled, None
+    if k <= 0:
+        raise MalformedGenerateResponseError("Invalid sampler head probability mass")
+
+    uniq_pos = np.sort(uniq_pos)
+    limit = max(num_top, 1)
+    u_rows = row_idx[uniq_pos]
+    u_counts = np.bincount(u_rows, minlength=n_tokens)
+    u_offs = np.r_[0, np.cumsum(u_counts)]
+    u_in_row = np.arange(len(uniq_pos), dtype=np.int64) - np.repeat(
+        u_offs[:-1], u_counts
+    )
+    head_pos = uniq_pos[u_in_row < limit]
+    head_lens = np.minimum(u_counts, limit)
+
+    valid_pos = head_pos[values[head_pos] != VLLM_LOGPROB_SENTINEL]
+    v_rows = row_idx[valid_pos]
+    if (np.bincount(v_rows, minlength=n_tokens) == 0).any():
+        raise MalformedGenerateResponseError("Invalid sampler head probability mass")
+    v_ids, v_vals = ids[valid_pos], values[valid_pos]
+    rank_order = np.lexsort((v_ids, -v_vals, v_rows))
+    r_rows = v_rows[rank_order]
+    r_ids = v_ids[rank_order]
+    r_vals = v_vals[rank_order]
+    r_counts = np.bincount(r_rows, minlength=n_tokens)
+    r_offs = np.r_[0, np.cumsum(r_counts)]
+    r_rank = np.arange(len(r_ids), dtype=np.int64) - np.repeat(r_offs[:-1], r_counts)
+    keep = r_rank < k
+    has_next = r_counts > k
+    if has_next.any():
+        cand_rows = np.flatnonzero(has_next)
+        k_idx = r_offs[cand_rows] + (k - 1)
+        tied_rows = cand_rows[r_vals[k_idx] == r_vals[k_idx + 1]]
+        if len(tied_rows):
+            boundary = np.full(n_tokens, -np.inf, dtype=np.float32)
+            boundary[tied_rows] = r_vals[r_offs[tied_rows] + k]
+            keep &= r_vals > boundary[r_rows]
+
+    sel_rows = r_rows[keep]
+    sel_counts = np.bincount(sel_rows, minlength=n_tokens)
+    if (sel_counts == 0).any():
+        raise MalformedGenerateResponseError("Invalid sampler head probability mass")
+    sel_ids = r_ids[keep]
+    sel_vals = r_vals[keep]
+    sel_offs = np.r_[0, np.cumsum(sel_counts)]
+    mass = np.add.reduceat(np.exp(sel_vals.astype(np.float64)), sel_offs[:-1])
+    if (mass > 1.0001).any():
+        raise MalformedGenerateResponseError("Invalid sampler head probability mass")
+    if (head_lens < k + 2).any():
+        raise MalformedGenerateResponseError(
+            "Engine returned fewer top logprobs than requested"
+        )
+    return sampled, _sampler_support(sel_ids, sel_counts, sel_vals, replayed=False)
+
+
+def _parse_compact_logprobs(
+    choice: Mapping[str, Any], completion_ids: list[int], k: int | None
+) -> tuple[np.ndarray, list[list[int]] | None, list[list[float]] | None]:
+    sampled, support = _parse_compact_support(choice, completion_ids, k)
+    if support is None:
+        return sampled, None, None
+    counts = support["counts"]
+    if not len(counts):
+        return sampled, [], []
+    cuts = np.cumsum(counts)[:-1]
     return (
-        np.asarray(sampled, dtype=np.float32),
-        top_ids if k is not None else None,
-        top_logprobs if k is not None else None,
+        sampled,
+        [row.tolist() for row in np.split(support["ids"], cuts)],
+        [row.tolist() for row in np.split(support["logprobs"], cuts)],
     )
 
 
@@ -627,7 +753,9 @@ async def generate(
     recorded sampling masks of truncated sampling, with logprobs normalized over each
     mask when the engine returned them. Otherwise, when ``sampling_params["logprobs"]``
     is a positive int, the rows are that many top candidates of the sampler's
-    distribution, independent of the sampled token and full-vocabulary normalized.
+    distribution, independent of the sampled token and full-vocabulary normalized;
+    when the server flags compact ``samples``, they are instead the sampler's i.i.d.
+    draws with repeats kept, each with its full-vocabulary logprob.
 
     ``prompt_attribution`` is the renderer's :class:`RenderedTokens` for
     the prompt — either the one this call computed via
@@ -769,11 +897,9 @@ async def generate(
             choice, completion_ids
         )
     elif choice.get("compact_logprobs") is not None:
-        completion_logprobs, top_ids, top_logprobs = _parse_compact_logprobs(
+        completion_logprobs, sampler_support = _parse_compact_support(
             choice, completion_ids, head_size
         )
-        if top_ids is not None and top_logprobs is not None:
-            sampler_support = _pack_sampler_rows(top_ids, top_logprobs, replayed=False)
     else:
         completion_logprobs = _parse_completion_logprobs(choice, completion_ids)
         if head_size is not None:

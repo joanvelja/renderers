@@ -234,6 +234,7 @@ MODEL_CATALOG = (
     # DeepSeek V4 ships a Python encoder instead of a Jinja chat template.
     # tests/reference_rendering.py supplies its independent reference oracle.
     _model("deepseek-ai/DeepSeek-V4-Flash-0731", bridge=True),
+    _model("deepseek-ai/DeepSeek-V4.1-Flash", bridge=True),
     _model(
         "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
         bridge=True,
@@ -797,6 +798,15 @@ def scenario_is_valid(
     case: ModelCase, scenario: Scenario, kwargs: Mapping[str, Any]
 ) -> bool:
     if scenario.id in case.excluded_scenarios:
+        return False
+    # Gemma 4's template renders a tool-calling message's content after its
+    # calls and folded responses (HF discussion #115). When the model samples
+    # prose before a call, the renderer keeps that sampled order and leaves a
+    # trailing tool cycle open; test_gemma4.py pins the deviation directly.
+    if case.resolved_renderer == "gemma4" and scenario.id in {
+        "tool-call-content",
+        "multiple-tool-calls-content",
+    }:
         return False
     if (
         scenario.only_renderers

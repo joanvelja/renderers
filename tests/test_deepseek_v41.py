@@ -16,7 +16,7 @@ from renderers import (
     ToolCallParseStatus,
     create_renderer,
 )
-from renderers.configs import config_from_name
+from renderers.base import MODEL_RENDERER_MAP
 from tests.model_assets import load_test_tokenizer, model_revision
 
 pytestmark = pytest.mark.model
@@ -67,8 +67,9 @@ def _decode(renderer, messages, **kwargs):
 
 
 def test_registration_and_native_defaults():
-    # Selected by name only: the shared parity suites need tool support for auto-mapping.
-    renderer = create_renderer(_tokenizer(), config_from_name("deepseek-v4.1"))
+    assert MODEL_RENDERER_MAP[MODEL] == "deepseek-v4.1"
+    assert MODEL_RENDERER_MAP["deepseek-ai/DeepSeek-V4.1-Flash-1017"] == "deepseek-v4.1"
+    renderer = create_renderer(_tokenizer())
 
     assert isinstance(renderer, DeepSeekV41Renderer)
     assert renderer.config.enable_thinking is True

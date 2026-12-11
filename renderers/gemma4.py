@@ -56,6 +56,7 @@ from renderers.qwen3_vl import (
 
 _ESCAPE = '<|"|>'
 _EMPTY_THOUGHT_PREFILL_MODELS = {
+    "google/gemma-4-12B-it",
     "google/gemma-4-26B-A4B-it",
     "google/gemma-4-31B-it",
 }
@@ -461,12 +462,13 @@ class Gemma4Renderer:
             model_name in _EMPTY_THOUGHT_PREFILL_MODELS
             or "<|channel>thought\\n<channel|>" in chat_template
         )
-        if self.config.preserve_thinking:
-            default_retention = "all"
-        elif not self.config.enable_thinking:
-            default_retention = "all"
-        else:
-            default_retention = "tool_cycle"
+        # With thinking off no historical turn carries reasoning, so a bridge
+        # across a user query reproduces the full render byte for byte. With
+        # thinking on the template strips reasoning from every non-tool-call
+        # turn before the last user query, so bridging must stop at the tool
+        # cycle; `preserve_thinking` widens only the tool-call gate and does
+        # not make a cross-query bridge exact.
+        default_retention = "tool_cycle" if self.config.enable_thinking else "all"
         self.effective_thinking_retention = resolve_thinking_retention(
             self.config, default_retention
         )
@@ -876,7 +878,28 @@ class Gemma4Renderer:
                 )
 
             tool_calls = msg.get("tool_calls") or []
+            # A sampled Gemma 4 turn halts at ``<|tool_response>`` right after
+            # its calls, so visible content on a tool-calling message can only
+            # precede them. Google's template appends it after the folded
+            # response and then closes the turn (HF discussion #115); rendering
+            # it that way would rewrite the sampled stream, so this is a
+            # deliberate deviation in two parts: the content goes before the
+            # calls, and ``has_content`` stays False so a trailing tool cycle
+            # is left open after the responses, awaiting continuation like an
+            # empty-content tool call. Legacy ``tool_responses`` messages keep
+            # the template's placement, where ``content`` is the post-response
+            # answer.
+            has_content = False
             if tool_calls:
+                em.set_msg_idx(msg_idx)
+                self._emit_content(
+                    em,
+                    msg.get("content"),
+                    role,
+                    mm_hashes,
+                    mm_placeholders,
+                    mm_items,
+                )
                 for tool_call in tool_calls:
                     function = tool_call.get("function") or tool_call
                     name = function.get("name") or ""
@@ -953,14 +976,15 @@ class Gemma4Renderer:
                     scan += 1
 
             em.set_msg_idx(msg_idx)
-            has_content = self._emit_content(
-                em,
-                msg.get("content"),
-                role,
-                mm_hashes,
-                mm_placeholders,
-                mm_items,
-            )
+            if not tool_calls:
+                has_content = self._emit_content(
+                    em,
+                    msg.get("content"),
+                    role,
+                    mm_hashes,
+                    mm_placeholders,
+                    mm_items,
+                )
 
             next_non_tool_role = None
             for next_idx in loop_indices[pos + 1 :]:

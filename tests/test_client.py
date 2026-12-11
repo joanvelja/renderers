@@ -16,6 +16,7 @@ from renderers.base import (
 )
 from renderers.client import (
     _parse_compact_logprobs,
+    _parse_compact_support,
     _parse_completion_top_logprobs,
     _parse_replayed_support,
     generate,
@@ -88,7 +89,7 @@ def _replayed_choice(rows, sampled):
 
 
 @pytest.mark.parametrize(
-    "error", [None, "mass", "unsampled", "duplicate", "mask", "empty"]
+    "error", [None, "mass", "unsampled", "duplicate", "mask", "empty", "draws"]
 )
 def test_replayed_support_keeps_the_recorded_mask_with_its_probabilities(error):
     rows = [[(3, 0.2), (1, 0.6), (2, 0.2)], [(9, 1.0)]]
@@ -106,6 +107,8 @@ def test_replayed_support_keeps_the_recorded_mask_with_its_probabilities(error):
         )["sampling_mask"]
     elif error == "empty":
         choice = _replayed_choice([], [])
+    elif error == "draws":
+        choice["compact_logprobs"]["samples"] = True
     if error not in (None, "empty"):
         with pytest.raises(MalformedGenerateResponseError):
             _parse_replayed_support(choice, sampled)
@@ -214,6 +217,153 @@ def test_parse_generate_response_preserves_multiple_compact_choices(separators):
         payload["choices"][2], [], 2
     )
     assert sampled.tolist() == [] and top_ids == [] and top_logprobs == []
+
+
+def test_compact_sampler_draws_keep_repeats_and_reject_malformed_rows():
+    choice = _compact_choice(
+        {
+            "logprobs": {
+                "content": [
+                    {
+                        "token": "token_id:7",
+                        "logprob": -2.0,
+                        "top_logprobs": [
+                            {"token": f"token_id:{i}", "logprob": p}
+                            for i, p in [(1, -0.1), (1, -0.1), (7, -2.0)]
+                        ],
+                    }
+                ]
+            }
+        }
+    )
+    choice["compact_logprobs"]["samples"] = True
+    sampled, ids, logprobs = _parse_compact_logprobs(choice, [7], 3)
+    assert sampled.tolist() == [-2.0]
+    assert ids == [[1, 1, 7]]
+    assert np.allclose(logprobs, [[-0.1, -0.1, -2.0]])
+
+    # Reject a single-entry row with zero draws (end - start < 2).
+    no_draws = _compact_choice(
+        {"logprobs": {"content": [{"token": "token_id:7", "logprob": -2.0}]}}
+    )
+    no_draws["compact_logprobs"]["samples"] = True
+    with pytest.raises(
+        MalformedGenerateResponseError, match="Invalid compact sampler draws"
+    ):
+        _parse_compact_logprobs(no_draws, [7], 1)
+
+    # Reject rows whose leading entry is not the sampled token or whose draws contain sentinel -9999.
+    bad_sentinel = _compact_choice(
+        {
+            "logprobs": {
+                "content": [
+                    {
+                        "token": "token_id:7",
+                        "logprob": -2.0,
+                        "top_logprobs": [
+                            {"token": "token_id:1", "logprob": -9999.0},
+                        ],
+                    }
+                ]
+            }
+        }
+    )
+    bad_sentinel["compact_logprobs"]["samples"] = True
+    with pytest.raises(
+        MalformedGenerateResponseError, match="Invalid compact sampler draws"
+    ):
+        _parse_compact_logprobs(bad_sentinel, [7], 1)
+
+
+@pytest.mark.parametrize(
+    "token_id, draw, value, k",
+    [(1, 7, -0.1, None), (7, 1, -9999.0, None), (7, 2**31, -0.1, 1)],
+)
+def test_compact_draws_require_valid_evidence_even_when_discarded(
+    token_id, draw, value, k
+):
+    entry = {
+        "token_id": token_id,
+        "logprob": -2.0,
+        "top_logprobs": [{"token_id": draw, "logprob": value}],
+    }
+    choice = _compact_choice({"logprobs": {"content": [entry]}})
+    choice["compact_logprobs"]["samples"] = True
+    with pytest.raises(MalformedGenerateResponseError):
+        _parse_compact_logprobs(choice, [7], k)
+
+
+def test_compact_support_vectorized_csr_matches_reference_across_heads_and_draws():
+    # Multi-token head selection with duplicate sampled IDs, boundary ties, and -9999 sentinels.
+    entries = [
+        {
+            "token_id": 4,
+            "logprob": -1.6094379,
+            "top_logprobs": [
+                {"token_id": 2, "logprob": -0.6931472},
+                {"token_id": 4, "logprob": -1.6094379},
+                {"token_id": 9, "logprob": -2.3025851},
+                {"token_id": 11, "logprob": -2.9957323},
+                {"token_id": 15, "logprob": -9999.0},
+            ],
+        },
+        {
+            "token_id": 1,
+            "logprob": -0.9162907,
+            "top_logprobs": [
+                {"token_id": 1, "logprob": -0.9162907},
+                {"token_id": 5, "logprob": -1.6094379},
+                {"token_id": 3, "logprob": -1.6094379},
+                {"token_id": 8, "logprob": -2.3025851},
+            ],
+        },
+    ]
+    raw_choice = {"logprobs": {"content": entries}}
+    ref_ids, ref_lps = _parse_completion_top_logprobs(raw_choice, [4, 1], 2)
+    sampled, support = _parse_compact_support(_compact_choice(raw_choice), [4, 1], 2)
+    assert support is not None and not support["replayed"]
+    assert support["ids"].dtype == np.int32
+    assert support["counts"].dtype == np.int32
+    assert support["logprobs"].dtype == np.float32
+    assert sampled.tolist() == pytest.approx([-1.6094379, -0.9162907])
+    assert support["counts"].tolist() == [len(r) for r in ref_ids]
+    assert support["ids"].tolist() == [i for r in ref_ids for i in r]
+    assert support["logprobs"].tolist() == pytest.approx(
+        [p for r in ref_lps for p in r]
+    )
+
+    # Direct CSR output for multi-token auxiliary draws with repeats kept.
+    draw_choice = _compact_choice(
+        {
+            "logprobs": {
+                "content": [
+                    {
+                        "token_id": 7,
+                        "logprob": -2.0,
+                        "top_logprobs": [
+                            {"token_id": 1, "logprob": -0.1},
+                            {"token_id": 1, "logprob": -0.1},
+                        ],
+                    },
+                    {
+                        "token_id": 3,
+                        "logprob": -0.5,
+                        "top_logprobs": [
+                            {"token_id": 3, "logprob": -0.5},
+                            {"token_id": 9, "logprob": -1.5},
+                        ],
+                    },
+                ]
+            }
+        }
+    )
+    draw_choice["compact_logprobs"]["samples"] = True
+    sampled_draws, draw_support = _parse_compact_support(draw_choice, [7, 3], 2)
+    assert sampled_draws.tolist() == pytest.approx([-2.0, -0.5])
+    assert draw_support is not None and not draw_support["replayed"]
+    assert draw_support["counts"].tolist() == [2, 2]
+    assert draw_support["ids"].tolist() == [1, 1, 3, 9]
+    assert draw_support["logprobs"].tolist() == pytest.approx([-0.1, -0.1, -0.5, -1.5])
 
 
 @pytest.mark.parametrize("sampled", [1, 3, 5])

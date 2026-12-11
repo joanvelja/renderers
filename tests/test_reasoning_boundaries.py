@@ -22,7 +22,7 @@ for _case in MODEL_CATALOG:
     _CASES.setdefault(_case.resolved_renderer, _case.model)
 
 _GLM = {"glm-4.5", "glm-5", "glm-5.1", "glm-5.3", "glm-5.3-flash"}
-_REOPENING_TAGS = _GLM | {"deepseek-v4"}
+_REOPENING_TAGS = _GLM | {"deepseek-v4", "deepseek-v4.1"}
 
 
 @lru_cache(None)
@@ -197,6 +197,7 @@ _TOOL_CALLS = {
     "glm-5.3-flash": _GLM_CALL,
     "minimax-m2": '<minimax:tool_call>\n<invoke name="danger">\n</invoke>\n</minimax:tool_call>',
     "deepseek-v4": '\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name="danger">\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>',
+    "deepseek-v4.1": '\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="danger">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>',
     "kimi-k2": _KIMI_CALL,
     "kimi-k2.5": _KIMI_CALL,
     "gemma4": "<|tool_call>call:danger{}<tool_call|>",

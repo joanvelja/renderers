@@ -197,6 +197,7 @@ _TOOL_CALLS = {
     "glm-5.3-flash": _GLM_CALL,
     "minimax-m2": '<minimax:tool_call>\n<invoke name="danger">\n</invoke>\n</minimax:tool_call>',
     "deepseek-v4": '\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name="danger">\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>',
+    "deepseek-v4.1": '\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="danger">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>',
     "kimi-k2": _KIMI_CALL,
     "kimi-k2.5": _KIMI_CALL,
     "gemma4": "<|tool_call>call:danger{}<tool_call|>",

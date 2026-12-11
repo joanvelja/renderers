@@ -88,7 +88,7 @@ def _replayed_choice(rows, sampled):
 
 
 @pytest.mark.parametrize(
-    "error", [None, "mass", "unsampled", "duplicate", "mask", "empty"]
+    "error", [None, "mass", "unsampled", "duplicate", "mask", "empty", "draws"]
 )
 def test_replayed_support_keeps_the_recorded_mask_with_its_probabilities(error):
     rows = [[(3, 0.2), (1, 0.6), (2, 0.2)], [(9, 1.0)]]
@@ -106,6 +106,8 @@ def test_replayed_support_keeps_the_recorded_mask_with_its_probabilities(error):
         )["sampling_mask"]
     elif error == "empty":
         choice = _replayed_choice([], [])
+    elif error == "draws":
+        choice["compact_logprobs"]["samples"] = True
     if error not in (None, "empty"):
         with pytest.raises(MalformedGenerateResponseError):
             _parse_replayed_support(choice, sampled)
@@ -214,6 +216,58 @@ def test_parse_generate_response_preserves_multiple_compact_choices(separators):
         payload["choices"][2], [], 2
     )
     assert sampled.tolist() == [] and top_ids == [] and top_logprobs == []
+
+
+def test_compact_sampler_draws_keep_repeats_and_reject_malformed_rows():
+    choice = _compact_choice(
+        {
+            "logprobs": {
+                "content": [
+                    {
+                        "token": "token_id:7",
+                        "logprob": -2.0,
+                        "top_logprobs": [
+                            {"token": f"token_id:{i}", "logprob": p}
+                            for i, p in [(1, -0.1), (1, -0.1), (7, -2.0)]
+                        ],
+                    }
+                ]
+            }
+        }
+    )
+    choice["compact_logprobs"]["samples"] = True
+    sampled, ids, logprobs = _parse_compact_logprobs(choice, [7], 3)
+    assert sampled.tolist() == [-2.0]
+    assert ids == [[1, 1, 7]]
+    assert np.allclose(logprobs, [[-0.1, -0.1, -2.0]])
+
+    # Reject a single-entry row with zero draws (end - start < 2).
+    no_draws = _compact_choice(
+        {"logprobs": {"content": [{"token": "token_id:7", "logprob": -2.0}]}}
+    )
+    no_draws["compact_logprobs"]["samples"] = True
+    with pytest.raises(MalformedGenerateResponseError, match="Invalid compact sampler draws"):
+        _parse_compact_logprobs(no_draws, [7], 1)
+
+    # Reject rows whose leading entry is not the sampled token or whose draws contain sentinel -9999.
+    bad_sentinel = _compact_choice(
+        {
+            "logprobs": {
+                "content": [
+                    {
+                        "token": "token_id:7",
+                        "logprob": -2.0,
+                        "top_logprobs": [
+                            {"token": "token_id:1", "logprob": -9999.0},
+                        ],
+                    }
+                ]
+            }
+        }
+    )
+    bad_sentinel["compact_logprobs"]["samples"] = True
+    with pytest.raises(MalformedGenerateResponseError, match="Invalid compact sampler draws"):
+        _parse_compact_logprobs(bad_sentinel, [7], 1)
 
 
 @pytest.mark.parametrize("sampled", [1, 3, 5])

@@ -367,7 +367,8 @@ def test_no_reasoning_format_keeps_literal_think_text():
 def test_catalog_covers_every_registered_renderer():
     from renderers.base import MODEL_RENDERER_MAP
 
-    assert set(MODEL_RENDERER_MAP.values()) <= {
+    # `intellect-4` is covered synthetically in `test_intellect4.py`.
+    assert set(MODEL_RENDERER_MAP.values()) - {"intellect-4"} <= {
         case.resolved_renderer for case in MODEL_CATALOG
     }
 

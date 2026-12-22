@@ -46,7 +46,8 @@ _CASES = [
 
 
 def test_continuation_catalog_covers_registered_renderers():
-    assert set(MODEL_RENDERER_MAP.values()) <= {
+    # `intellect-4` is covered synthetically in `test_intellect4.py`.
+    assert set(MODEL_RENDERER_MAP.values()) - {"intellect-4"} <= {
         case.resolved_renderer for case in MODEL_CATALOG
     }
 

@@ -498,6 +498,36 @@ def test_legacy_assistant_tool_responses_preserve_mask_contract():
             assert rendered.is_content[index] == rendered.sampled_mask[index]
 
 
+def test_legacy_assistant_tool_calls_and_responses_keep_post_response_content_and_close_turn():
+    tokenizer, _ = _gemma4()
+    renderer = Gemma4Renderer(tokenizer)
+    messages = [
+        {"role": "user", "content": "Check."},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "check", "arguments": {"city": "Rome"}},
+                }
+            ],
+            "tool_responses": [{"name": "check", "response": {"ok": True}}],
+            "content": "Final answer.",
+        },
+    ]
+    rendered = renderer.render(messages)
+    decoded = tokenizer.decode(rendered.token_ids, skip_special_tokens=False)
+    call_pos = decoded.index("<|tool_call>")
+    resp_end_pos = decoded.index("<tool_response|>")
+    answer_pos = decoded.index("Final answer.")
+    assert call_pos < resp_end_pos < answer_pos
+    assert decoded.endswith("Final answer.<turn|>\n")
+    for index, message_index in enumerate(rendered.message_indices):
+        if message_index == 1:
+            assert rendered.is_content[index] == rendered.sampled_mask[index]
+
+
 def test_bridge_across_user_turn_is_exact_with_thinking_off():
     tokenizer, _ = _gemma4()
     renderer = Gemma4Renderer(tokenizer, Gemma4RendererConfig(enable_thinking=False))

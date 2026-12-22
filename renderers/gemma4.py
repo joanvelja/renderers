@@ -889,17 +889,19 @@ class Gemma4Renderer:
             # empty-content tool call. Legacy ``tool_responses`` messages keep
             # the template's placement, where ``content`` is the post-response
             # answer.
+            legacy_responses = msg.get("tool_responses") or []
             has_content = False
             if tool_calls:
-                em.set_msg_idx(msg_idx)
-                self._emit_content(
-                    em,
-                    msg.get("content"),
-                    role,
-                    mm_hashes,
-                    mm_placeholders,
-                    mm_items,
-                )
+                if not legacy_responses:
+                    em.set_msg_idx(msg_idx)
+                    self._emit_content(
+                        em,
+                        msg.get("content"),
+                        role,
+                        mm_hashes,
+                        mm_placeholders,
+                        mm_items,
+                    )
                 for tool_call in tool_calls:
                     function = tool_call.get("function") or tool_call
                     name = function.get("name") or ""
@@ -925,7 +927,6 @@ class Gemma4Renderer:
                 previous_message_type = "tool_call"
 
             rendered_tool_response = False
-            legacy_responses = msg.get("tool_responses") or []
             if legacy_responses:
                 for response in legacy_responses:
                     self._emit_tool_response_body(
@@ -976,7 +977,7 @@ class Gemma4Renderer:
                     scan += 1
 
             em.set_msg_idx(msg_idx)
-            if not tool_calls:
+            if not tool_calls or legacy_responses:
                 has_content = self._emit_content(
                     em,
                     msg.get("content"),

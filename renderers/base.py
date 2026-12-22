@@ -1494,10 +1494,10 @@ def _populate_registry():
     from renderers.prime_qwen3 import PrimeQwen3Renderer
     from renderers.qwen3 import Qwen3Renderer
     from renderers.qwen3_vl import Qwen3VLRenderer
-    from renderers.qwen4 import Qwen4Renderer
     from renderers.qwen35 import Qwen35Renderer
     from renderers.qwen36 import Qwen36Renderer
     from renderers.qwen38 import Qwen38Renderer
+    from renderers.qwen4 import Qwen4Renderer
 
     RENDERER_REGISTRY.update(
         {

@@ -9,9 +9,6 @@ Verifies for every hand-coded renderer that ``bridge_to_next_turn``:
      decoding the extension should contain the new-message content and a
      generation-prompt-looking tail.
 
-DefaultRenderer is excluded because it intentionally returns None (it
-doesn't know its template's close). That path is exercised by the caller
-fallback in ``test_renderer_e2e.py``.
 """
 
 from __future__ import annotations
@@ -20,6 +17,8 @@ from functools import lru_cache
 
 import pytest
 from parity import models_for
+
+from renderers.base import MODEL_RENDERER_MAP
 
 _BRIDGE_MODELS = [(case.model, case.renderer) for case in models_for("bridge")]
 
@@ -178,6 +177,10 @@ def test_bridge_synthesises_close_on_truncation(br_renderer_all, br_model):
         prev_completion_trunc,
         [{"role": "user", "content": "What's 2+2?"}],
     )
+    if MODEL_RENDERER_MAP.get(br_model) == "inkling-2":
+        # Thinking Machines' own renderer declines a truncated turn too.
+        assert bridged is None
+        return
     assert bridged is not None, (
         f"{br_model}: bridge returned None on truncation; expected synth-close"
     )

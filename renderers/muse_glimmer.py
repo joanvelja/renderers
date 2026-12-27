@@ -32,9 +32,11 @@ import json
 import re
 from collections.abc import Mapping
 from datetime import datetime
+from dataclasses import replace
 from typing import Any
 
 from renderers.base import (
+    MediaPlaceholder,
     Message,
     MultiModalData,
     ParsedResponse,
@@ -43,16 +45,18 @@ from renderers.base import (
     Tokenizer,
     ToolCallParseStatus,
     ToolSpec,
-    _get_offset_tokenizer,
-    _infer_offsets_from_decode,
+    encode_with_offsets,
     extract_message_tool_names,
+    load_json,
+    message_reasoning,
     reject_assistant_in_extension,
     resolve_thinking_retention,
     should_rerender_for_thinking_retention,
 )
 from renderers.configs import MuseGlimmerRendererConfig
+from renderers.qwen3_vl import IMAGE_TYPES
+from renderers.stream import TokenRenderer
 
-_IMAGE_TYPES = ("image", "image_url")
 _UNSUPPORTED_MEDIA_TYPES = ("video", "video_url", "audio", "audio_url", "input_audio")
 
 _DEFAULT_SYSTEM = "You are a helpful AI assistant."
@@ -134,8 +138,8 @@ def _arguments(tool_call: Mapping[str, Any]) -> Mapping[str, Any]:
     if isinstance(args, str):
         # The template requires a mapping; accept OpenAI-style JSON strings.
         try:
-            args = json.loads(args) if args.strip() else {}
-        except json.JSONDecodeError as exc:
+            args = load_json(args) if args.strip() else {}
+        except ValueError as exc:
             raise ValueError(
                 "Muse Glimmer tool_call.function.arguments must be a JSON object"
             ) from exc
@@ -178,11 +182,12 @@ class _TokenStream:
 
     def __init__(self, tokenizer: Tokenizer):
         self._tokenizer = tokenizer
-        self._offsets = _get_offset_tokenizer(tokenizer)
+        self._content_known = True
         self.tokens: list[int] = []
         self.indices: list[int] = []
         self.sampled: list[bool] = []
         self.content: list[bool] = []
+        self.media: list[MediaPlaceholder] = []
         self._pending: list[tuple[str, int, bool, bool]] = []
 
     def special(
@@ -203,14 +208,8 @@ class _TokenStream:
         if not segments:
             return
         full = "".join(s[0] for s in segments)
-        if self._offsets is not None:
-            enc = self._offsets(
-                full, add_special_tokens=False, return_offsets_mapping=True
-            )
-            ids, offsets = list(enc["input_ids"]), list(enc["offset_mapping"])
-        else:
-            ids = self._tokenizer.encode(full, add_special_tokens=False)
-            offsets = _infer_offsets_from_decode(self._tokenizer, ids, full)
+        ids, offsets = encode_with_offsets(self._tokenizer, full)
+        self._content_known &= offsets is not None
         bounds, pos = [], 0
         for seg in segments:
             bounds.append((pos, pos + len(seg[0])))
@@ -233,7 +232,7 @@ class _TokenStream:
 
     def rendered(self, messages: list[Message], *, prefix: int = 0) -> RenderedTokens:
         self.flush()
-        content = self.content if self._offsets is not None else []
+        content = self.content if self._content_known else []
         if content and prefix:
             content = [False] * prefix + content
         return RenderedTokens(
@@ -243,10 +242,11 @@ class _TokenStream:
             is_content=content,
             message_roles=[m.get("role") or "" for m in messages],
             message_tool_names=extract_message_tool_names(messages),
+            media=self.media,
         )
 
 
-class MuseGlimmerRenderer:
+class MuseGlimmerRenderer(TokenRenderer):
     """Deterministic message → token renderer for Muse Glimmer (ATEM)."""
 
     _config_cls = MuseGlimmerRendererConfig
@@ -283,13 +283,6 @@ class MuseGlimmerRenderer:
         self._eom = self._token_id("<|eom|>")
         self._patch = self._token_id("<|patch|>")
 
-    def _token_id(self, token: str) -> int:
-        tid = self._tokenizer.convert_tokens_to_ids(token)
-        assert isinstance(tid, int) and tid != self._tokenizer.unk_token_id, (
-            f"Special token {token!r} not found in tokenizer vocabulary"
-        )
-        return tid
-
     @property
     def mm_token_type_id_map(self) -> dict[int, int]:
         return {self._patch: 1}
@@ -311,7 +304,7 @@ class MuseGlimmerRenderer:
                     raise NotImplementedError(
                         f"MuseGlimmerRenderer does not support {kind!r} content"
                     )
-                if kind in _IMAGE_TYPES:
+                if kind in IMAGE_TYPES:
                     if role not in ("system", "user", "tool"):
                         raise NotImplementedError(
                             f"MuseGlimmerRenderer does not support images in {role!r} messages"
@@ -338,9 +331,12 @@ class MuseGlimmerRenderer:
                 stream.text(
                     item.get("text", ""), msg_idx, sampled=sampled, content=True
                 )
-            elif isinstance(item, dict) and item.get("type") in _IMAGE_TYPES:
+            elif isinstance(item, dict) and item.get("type") in IMAGE_TYPES:
                 # The placeholder stands for caller-provided image data.
                 stream.special(self._patch, msg_idx, sampled=False, content=True)
+                stream.media.append(
+                    MediaPlaceholder("image", len(stream.tokens) - 1, item)
+                )
 
     @staticmethod
     def _text_of(content: Any) -> str:
@@ -425,7 +421,7 @@ class MuseGlimmerRenderer:
         parts: list[str | None] = [""]
         if isinstance(content, list):
             for item in content:
-                if isinstance(item, dict) and item.get("type") in _IMAGE_TYPES:
+                if isinstance(item, dict) and item.get("type") in IMAGE_TYPES:
                     parts.extend([None, ""])
                 else:
                     parts[-1] = (parts[-1] or "") + self._text_of([item])
@@ -515,7 +511,7 @@ class MuseGlimmerRenderer:
             stream.special(self._message, i, sampled=True, content=True)
 
         opener_sampled = continues
-        reasoning = msg.get("reasoning_content")
+        reasoning = message_reasoning(msg)
         if reasoning:
             header("self", opener_sampled)
             stream.text(reasoning, i, sampled=True, content=True)
@@ -789,8 +785,8 @@ class MuseGlimmerRenderer:
             for p in _PARAM_RE.finditer(m.group("body")):
                 value = p.group("value")
                 try:
-                    value = json.loads(value)
-                except (json.JSONDecodeError, ValueError):
+                    value = load_json(value)
+                except ValueError:
                     pass
                 arguments[p.group("key")] = value
             calls.append(
@@ -910,4 +906,5 @@ class MuseGlimmerRenderer:
             is_content=ext.is_content,
             message_roles=ext.message_roles,
             message_tool_names=ext.message_tool_names,
+            media=[replace(m, offset=m.offset + len(previous)) for m in ext.media],
         )

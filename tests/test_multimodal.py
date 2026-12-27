@@ -30,7 +30,7 @@ from renderers import (
     Qwen3VLRenderer,
     create_renderer,
 )
-from renderers.base import MODEL_RENDERER_MAP
+from renderers.base import MODEL_RENDERER_MAP, is_multimodal
 from renderers.configs import _config_class_for
 from tests.model_assets import load_test_processor, model_revision
 from tests.model_assets import load_test_tokenizer as load_tokenizer
@@ -409,6 +409,20 @@ def _build_cases(make_part, image):
             True,
             id="multi_turn_two_images",
         ),
+        pytest.param(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "  Look: "},
+                        make_part(image),
+                        {"type": "text", "text": " What color?\n"},
+                    ],
+                }
+            ],
+            True,
+            id="whitespace_around_text",
+        ),
     ]
 
 
@@ -418,6 +432,33 @@ def _build_tool_image_cases(make_part, image):
     trajectories produce post-action screenshots as tool responses, so
     handling images here is load-bearing for that workload."""
     return [
+        pytest.param(
+            [
+                {"role": "user", "content": "Take a screenshot."},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "type": "function",
+                            "function": {"name": "screenshot", "arguments": {}},
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "c1",
+                    "content": [
+                        {"type": "text", "text": "  Captured: "},
+                        make_part(image),
+                        {"type": "text", "text": " Done.\n"},
+                    ],
+                },
+            ],
+            True,
+            id="tool_response_whitespace_around_text",
+        ),
         pytest.param(
             [
                 {"role": "user", "content": "Take a screenshot."},
@@ -564,6 +605,7 @@ def _skip_for_disabled_thinking_deviation(renderer, case_id) -> bool:
         and case_id
         in (
             "multi_turn_two_images",
+            "tool_response_whitespace_around_text",
             "tool_response_with_image",
             "multi_turn_tool_response_images",
             "consecutive_tools_mixed_media",
@@ -881,11 +923,7 @@ def test_modality_registry_models_route_to_renderer():
             continue
         tokenizer = load_tokenizer(model_name)
         renderer = create_renderer(tokenizer)
-        # We expect a hand-coded VL renderer, not the default fallback.
-        assert not type(renderer).__name__.startswith("Default"), (
-            f"{model_name} routed to DefaultRenderer despite being in "
-            f"MULTIMODAL_MODELS — add it to MODEL_RENDERER_MAP."
-        )
+        assert is_multimodal(renderer), model_name
 
 
 @pytest.mark.parametrize(

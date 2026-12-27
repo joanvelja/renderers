@@ -18,9 +18,9 @@ tests pin:
   per message that ``zip``s against ``message_roles``. Slicing
   ``token_ids[start:end]`` recovers the message's tokens.
 
-Renderers that opt out of ``sampled_mask`` (DefaultRenderer — the
-Jinja template is opaque) are exempt from the ``sampled_only``
-assertions and return all zeros from the helper under that flag.
+Renderers that opt out of ``sampled_mask`` are exempt from the
+``sampled_only`` assertions and return all zeros from the helper under
+that flag.
 """
 
 from __future__ import annotations
@@ -70,7 +70,8 @@ def test_tokens_per_message_sampled_lt_total_for_assistant(model_name, renderer)
     The template wraps an assistant turn with at least one role-tag
     token (``<|im_start|>assistant\\n`` or equivalent) that the model
     doesn't sample at inference. Skips renderers that opt out of
-    ``sampled_mask`` (DefaultRenderer).
+    ``sampled_mask`` and templates with no generation
+    prompt, where the model samples the role tag too.
     """
     msgs = [
         {"role": "user", "content": "Hi"},
@@ -78,6 +79,10 @@ def test_tokens_per_message_sampled_lt_total_for_assistant(model_name, renderer)
     ]
     rendered = renderer.render(msgs)
     if not rendered.sampled_mask:
+        return
+    if renderer.render_ids(msgs[:1], add_generation_prompt=True) == renderer.render_ids(
+        msgs[:1]
+    ):
         return
 
     total = rendered.tokens_per_message()
@@ -148,8 +153,7 @@ def test_tokens_per_message_bridge_attributes_new_messages(model_name, renderer)
     per-token attribution AND populated ``message_roles`` for
     ``new_messages``. ``sampled_mask`` is uniformly ``False``.
 
-    DefaultRenderer's ``bridge_to_next_turn`` returns ``None``
-    unconditionally, so we skip when bridge is unsupported.
+    Skips renderers whose bridge declines this extension.
     """
     prior = [
         {"role": "user", "content": "Hi"},

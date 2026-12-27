@@ -9,7 +9,7 @@ import json
 from functools import lru_cache
 
 import pytest
-from parity import MODEL_CATALOG, TOOLS, kwarg_combinations
+from parity import MODEL_CATALOG, TOOLS, UNCATALOGED_RENDERERS, kwarg_combinations
 from reference_continuations import ANSWER, REASONING, reference_continuation
 from replay import assert_evidence, replay_client
 
@@ -24,30 +24,21 @@ pytestmark = pytest.mark.model
 
 # Both matrices visit checkpoints in groups; reuse within each group only.
 _tokenizer = lru_cache(maxsize=1)(load_tokenizer)
-# Default has no configured tool parser; Llama's template permits one call;
+# Llama's template permits one call;
 # Harmony's handoff ends generation at the first call. Other formats can emit
 # multiple calls in one sampled continuation.
-# The template-parity Inkling 2 renderer has no thinking-retention bridge; its
-# rendering is covered by the parity matrix instead.
-_EXCLUDED = {"inkling-2"}
 _CASES = [
     pytest.param(case, kwargs, calls, id=f"{case.model}-{kwargs}-calls={calls}")
     for case in MODEL_CATALOG
-    if case.resolved_renderer not in _EXCLUDED
     for kwargs in kwarg_combinations(case)
     for calls in (
-        [0]
-        if case.resolved_renderer == "default"
-        else [0, 1]
-        if case.resolved_renderer in {"llama-3", "gpt-oss"}
-        else [0, 1, 2]
+        [0, 1] if case.resolved_renderer in {"llama-3", "gpt-oss"} else [0, 1, 2]
     )
 ]
 
 
 def test_continuation_catalog_covers_registered_renderers():
-    # `intellect-4` is covered synthetically in `test_intellect4.py`.
-    assert set(MODEL_RENDERER_MAP.values()) - {"intellect-4"} <= {
+    assert set(MODEL_RENDERER_MAP.values()) - UNCATALOGED_RENDERERS <= {
         case.resolved_renderer for case in MODEL_CATALOG
     }
 
@@ -107,9 +98,7 @@ async def test_reference_continuation_through_generate(case, kwargs, calls):
         assert_evidence(result, sampled)
         assert result["content"].strip() == ("" if calls else ANSWER)
         assert (result["reasoning_content"] or "").strip() == reasoning
-        assert result["reasoning_complete"] is (
-            None if case.resolved_renderer == "default" else True
-        )
+        assert result["reasoning_complete"] is True
         assert result["finish_reason"] == ("tool_calls" if calls else "stop")
         assert len(result["tool_calls"]) == calls
         for call, city in zip(result["tool_calls"], ["Tokyo", "Berlin"]):
@@ -133,11 +122,7 @@ async def test_reference_continuation_through_generate(case, kwargs, calls):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case",
-    [
-        case
-        for case in MODEL_CATALOG
-        if case.resolved_renderer not in _EXCLUDED | {"default"}
-    ],
+    MODEL_CATALOG,
     ids=lambda case: case.model,
 )
 async def test_reference_continuation_after_tool_dispatch(case):
@@ -181,7 +166,7 @@ async def test_reference_continuation_after_tool_dispatch(case):
     }
     if result["reasoning_content"]:
         assistant["reasoning_content"] = result["reasoning_content"]
-    if case.resolved_renderer in {"deepseek-v3", "deepseek-r1"}:
+    if case.resolved_renderer == "deepseek-v3":
         assistant["content"] = None
         assistant["tool_calls"][0]["function"]["arguments"] = json.dumps(arguments)
     messages += [

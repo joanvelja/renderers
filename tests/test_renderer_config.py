@@ -11,7 +11,6 @@ from renderers import (
     AutoRendererConfig,
     BaseRendererConfig,
     DeepSeekV41RendererConfig,
-    DefaultRendererConfig,
     Gemma4RendererConfig,
     GLM5RendererConfig,
     GLM53RendererConfig,
@@ -68,20 +67,6 @@ def test_discriminated_union_rejects_wrong_renderer_kwargs():
     ta = TypeAdapter(RendererConfig)
     with pytest.raises(ValidationError, match="add_vision_id"):
         ta.validate_python({"name": "qwen3", "add_vision_id": True})
-
-
-def test_default_renderer_config_accepts_arbitrary_extras():
-    """``DefaultRenderer`` wraps ``apply_chat_template`` for unknown
-    templates, so its config uses ``extra="allow"`` and surfaces extras
-    via ``model_extra``."""
-    cfg = DefaultRendererConfig(
-        tool_parser="qwen3", enable_thinking=False, custom_jinja_kwarg=True
-    )
-    assert cfg.tool_parser == "qwen3"
-    assert cfg.model_extra == {
-        "enable_thinking": False,
-        "custom_jinja_kwarg": True,
-    }
 
 
 def test_create_renderer_forwards_typed_config_to_renderer(monkeypatch):
@@ -148,11 +133,21 @@ def test_create_renderer_auto_applies_chat_template_kwargs(monkeypatch):
     assert renderer.config.enable_thinking is False
 
 
-def test_auto_unknown_model_rejects_chat_template_kwargs():
-    tok = SimpleNamespace(name_or_path="unknown/text-model")
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"config": AutoRendererConfig(thinking_retention="all")},
+        {"chat_template_kwargs": {"enable_thinking": False}},
+    ],
+    ids=["no-config", "auto", "template-kwargs"],
+)
+def test_auto_rejects_unregistered_model(kwargs):
+    """No fallback: a guessed template corrupts prompts without an error."""
+    tok = SimpleNamespace(name_or_path="unknown/model")
 
-    with pytest.raises(ValueError, match="chat_template_kwargs"):
-        create_renderer(tok, chat_template_kwargs={"enable_thinking": False})
+    with pytest.raises(ValueError, match="unknown/model.*CustomRendererConfig"):
+        create_renderer(tok, **kwargs)
 
 
 def test_chat_template_kwargs_validate_against_explicit_allowlist(monkeypatch):
@@ -191,22 +186,6 @@ def test_chat_template_kwargs_reject_renderer_internal_fields(monkeypatch):
     assert renderer.config.image_cache_max == 1
 
 
-def test_default_renderer_chat_template_kwargs_remain_open_ended():
-    renderer = create_renderer(
-        SimpleNamespace(name_or_path="unknown/text-model"),
-        DefaultRendererConfig(),
-        chat_template_kwargs={"custom_jinja_kwarg": True},
-    )
-    assert renderer.config.model_extra == {"custom_jinja_kwarg": True}
-
-    with pytest.raises(ValueError, match="tool_parser"):
-        create_renderer(
-            SimpleNamespace(name_or_path="unknown/text-model"),
-            DefaultRendererConfig(),
-            chat_template_kwargs={"tool_parser": "qwen3"},
-        )
-
-
 def test_chat_template_kwargs_conflict_with_explicit_config():
     with pytest.raises(ValidationError, match="thinking_retention"):
         create_renderer(
@@ -231,15 +210,6 @@ def test_chat_template_kwargs_preserve_default_field_unset_state(monkeypatch):
 
     assert renderer.config.thinking_retention == "all"
     assert renderer.config.enable_thinking is False
-
-
-def test_create_renderer_default_argument_is_auto():
-    """Passing no config is equivalent to passing ``AutoRendererConfig()``
-    — short form for the common case."""
-    tok = SimpleNamespace(name_or_path="")  # no MODEL_RENDERER_MAP entry
-    renderer = create_renderer(tok)
-    # Falls through to DefaultRenderer when no match and no vision config.
-    assert renderer.__class__.__name__ == "DefaultRenderer"
 
 
 @pytest.mark.parametrize(
@@ -370,30 +340,6 @@ def test_model_renderer_map_registers_gemma4_12b_and_deepseek_v41(
         AutoRendererConfig(),
     )
     assert isinstance(resolved, expected_config_cls)
-
-
-def test_default_renderer_rejects_explicit_retention():
-    """Opaque apply_chat_template fallback cannot implement bridge policy."""
-    tok = SimpleNamespace(name_or_path="")
-    create_renderer(tok, DefaultRendererConfig())
-
-    for retention in ("tool_cycle", "all"):
-        with pytest.raises(ValueError, match="DefaultRenderer"):
-            create_renderer(tok, DefaultRendererConfig(thinking_retention=retention))
-
-
-def test_default_renderer_config_rejects_legacy_preserve_flags():
-    """``DefaultRendererConfig`` is ``extra="allow"``, so the removed
-    ``preserve_*`` bools would otherwise slip into ``model_extra`` and be
-    forwarded to ``apply_chat_template`` silently. A validator rejects them
-    with a migration message; genuine Jinja kwargs still pass through."""
-    with pytest.raises(ValidationError, match="thinking_retention"):
-        DefaultRendererConfig(preserve_all_thinking=True)
-    with pytest.raises(ValidationError, match="thinking_retention"):
-        DefaultRendererConfig(preserve_thinking_between_tool_calls=True)
-
-    cfg = DefaultRendererConfig(some_jinja_kwarg=True)
-    assert cfg.model_extra["some_jinja_kwarg"] is True
 
 
 def test_message_required_keys():

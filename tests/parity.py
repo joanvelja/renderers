@@ -42,7 +42,7 @@ class ModelCase:
     def resolved_renderer(self) -> str:
         if self.renderer != "auto":
             return self.renderer
-        return MODEL_RENDERER_MAP.get(self.model, "default")
+        return MODEL_RENDERER_MAP[self.model]
 
     @property
     def oracle(self) -> str:
@@ -68,9 +68,7 @@ def _model(
         suites.add("roundtrip")
     if bridge:
         suites.add("bridge")
-    resolved_renderer = (
-        MODEL_RENDERER_MAP.get(model, "default") if renderer == "auto" else renderer
-    )
+    resolved_renderer = MODEL_RENDERER_MAP[model] if renderer == "auto" else renderer
     if reference_oracle_for_renderer(resolved_renderer) == "harmony":
         suites.discard("plain-parser")
         suites.discard("build-helpers")
@@ -97,12 +95,16 @@ MODEL_CATALOG = (
         bridge=True,
         extra_suites={"tool-arg-types", "disabled-thinking"},
     ),
+    _model("Qwen/Qwen3-4B-Instruct-2507", bridge=True),
+    _model("Qwen/Qwen3-4B-Thinking-2507", bridge=True),
     _model(
         "PrimeIntellect/Qwen3-0.6B",
         bridge=True,
         extra_suites={"tool-arg-types"},
     ),
     _model("PrimeIntellect/Qwen3-1.7B", shared=False, roundtrip=False),
+    _model("PrimeIntellect/INTELLECT-3", bridge=True, extra_suites={"tool-arg-types"}),
+    _model("PrimeIntellect/INTELLECT-3.1", shared=False, roundtrip=False),
     _model("Qwen/Qwen3.5-0.8B", shared=False, roundtrip=False),
     _model("Qwen/Qwen3.5-2B", shared=False, roundtrip=False),
     _model("Qwen/Qwen3.5-4B", shared=False, roundtrip=False),
@@ -184,6 +186,8 @@ MODEL_CATALOG = (
         bridge=True,
         extra_suites={"glm-tool-names"},
     ),
+    _model("MiniMaxAI/MiniMax-M2", shared=False, roundtrip=False),
+    _model("MiniMaxAI/MiniMax-M2.1", shared=False, roundtrip=False),
     _model(
         "MiniMaxAI/MiniMax-M2.5",
         bridge=True,
@@ -204,6 +208,7 @@ MODEL_CATALOG = (
         bridge=False,
         excluded={"inline-thinking-history"},
     ),
+    # V3's template leaves tool calls unclosed or drops them.
     _model(
         "deepseek-ai/DeepSeek-V3",
         shared=False,
@@ -220,22 +225,10 @@ MODEL_CATALOG = (
             "multi-step-tool-cycle",
         },
     ),
-    _model(
-        "deepseek-ai/DeepSeek-R1",
-        shared=False,
-        roundtrip=False,
-        excluded={
-            "tool-call-content",
-            "tool-call-none",
-            "multiple-tool-calls",
-            "multiple-tool-calls-content",
-            "tool-response",
-            "named-tool-response",
-            "consecutive-tool-responses",
-            "full-tool-cycle",
-            "multi-step-tool-cycle",
-        },
-    ),
+    # From the second round on, R1's template drops the tokens that open the tool
+    # calls and results. R1-0528 fixed that.
+    _model("deepseek-ai/DeepSeek-R1", bridge=True, excluded={"multi-step-tool-cycle"}),
+    _model("deepseek-ai/DeepSeek-R1-0528", bridge=True),
     # DeepSeek V4 ships a Python encoder instead of a Jinja chat template.
     # tests/reference_rendering.py supplies its independent reference oracle.
     _model("deepseek-ai/DeepSeek-V4-Flash-0731", bridge=True),
@@ -291,25 +284,13 @@ MODEL_CATALOG = (
     ),
     _model("thinkingmachines/Inkling", bridge=True),
     _model("thinkingmachines/Inkling-Small", bridge=True),
-    _model(
-        "thinkingmachines/Inkling-2-Small",
-        shared=False,
-        roundtrip=False,
-        kwarg_values={"reasoning_effort": (None,)},
-    ),
-    _model(
-        "thinkingmachines/Inkling-2-Mini",
-        shared=False,
-        roundtrip=False,
-        kwarg_values={"reasoning_effort": (None,)},
-    ),
-    _model(
-        "Qwen/Qwen2.5-0.5B-Instruct",
-        renderer="default",
-        roundtrip=True,
-        bridge=False,
-    ),
+    _model("thinkingmachines/Inkling-2-Small", bridge=True),
+    _model("thinkingmachines/Inkling-2-Mini", bridge=True),
 )
+
+# Registered renderers with no catalog checkpoint. INTELLECT-4 has no reference
+# chat template to check against; tests/test_intellect4.py covers it.
+UNCATALOGED_RENDERERS = frozenset({"intellect-4"})
 
 
 def models_for(suite: str) -> tuple[ModelCase, ...]:
@@ -433,6 +414,7 @@ SCENARIOS = (
         ],
         only_renderers={
             "prime-qwen3",
+            "intellect-3",
             "kimi-k2",
             "nemotron-3",
             "nemotron-3-ultra",
@@ -631,6 +613,7 @@ SCENARIOS = (
         tools=TOOLS,
         only_renderers={
             "prime-qwen3",
+            "intellect-3",
             "nemotron-3",
             "nemotron-3-ultra",
             "nemotron-3.5",
@@ -648,6 +631,7 @@ SCENARIOS = (
         ],
         only_renderers={
             "prime-qwen3",
+            "intellect-3",
             "nemotron-3",
             "nemotron-3-ultra",
             "nemotron-3.5",
@@ -762,6 +746,7 @@ KWARG_VALUES: Mapping[str, tuple[Any, ...]] = {
     "model_identity": (
         "You are a helpful assistant. Your name is MiniMax-M2.5 and is built by MiniMax.",
         "You are CustomBot, a research assistant.",
+        None,
     ),
     "render_assistant_messages_raw": (True, False),
     "add_vision_id": (True, False),

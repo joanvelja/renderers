@@ -24,11 +24,16 @@ Mid-conversation system messages are not supported yet.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Sequence
 from typing import Any, Mapping
 
-from renderers.base import Message, RenderedTokens, ToolSpec
+from renderers.base import (
+    Message,
+    RenderedTokens,
+    ToolSpec,
+    load_json,
+    message_reasoning,
+)
 from renderers.configs import DeepSeekV41RendererConfig
 from renderers.deepseek_v4 import _DSML, DeepSeekV4Renderer, _LogicalMessage
 from renderers.tagged import DEEPSEEK_V41_GRAMMAR
@@ -48,7 +53,7 @@ def _split_inline_reasoning(message: Message) -> Message:
     content = message.get("content")
     if (
         message["role"] != "assistant"
-        or message.get("reasoning_content") is not None
+        or message_reasoning(message) is not None
         or not isinstance(content, str)
     ):
         return message
@@ -98,8 +103,8 @@ class DeepSeekV41Renderer(DeepSeekV4Renderer):
             if not isinstance(arguments, str):
                 break
             try:
-                arguments = json.loads(arguments)
-            except json.JSONDecodeError:
+                arguments = load_json(arguments)
+            except ValueError:
                 break
         if isinstance(arguments, Mapping):
             return dict(arguments)

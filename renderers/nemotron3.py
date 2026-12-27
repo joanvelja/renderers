@@ -22,21 +22,22 @@ from typing import Any
 from renderers.reasoning import scan_reasoning, prompt_ends_in_reasoning
 
 from renderers.base import (
+    MediaPlaceholder,
     Message,
     MultiModalData,
     ParsedResponse,
     PlaceholderRange,
     RenderedTokens,
-    ToolSpec,
     Tokenizer,
-    _content_mask_or_empty,
+    ToolSpec,
     _require_transformers,
-    attribute_text_segments,
-    extract_message_tool_names,
+    load_json,
+    message_reasoning,
     reject_assistant_in_extension,
     resolve_thinking_retention,
     should_rerender_for_thinking_retention,
     trim_to_turn_close,
+    unmark_prefill,
 )
 from renderers.configs import (
     Nemotron3RendererConfig,
@@ -44,7 +45,13 @@ from renderers.configs import (
     Nemotron35RendererConfig,
 )
 from renderers.parsing import parse_qwen35
-from renderers.qwen3_vl import _image_hash, _is_image_part, _load_pil_image
+from renderers.qwen3_vl import (
+    _image_hash,
+    _image_source,
+    _is_image_part,
+    _load_pil_image,
+)
+from renderers.stream import TokenRenderer, TokenStream
 
 # ---------------------------------------------------------------------------
 # Tool system prompt constants
@@ -72,6 +79,10 @@ _TOOLS_INSTRUCTIONS = (
 )
 
 
+def _tojson(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
 def _render_extra_keys(obj: dict[str, Any], handled_keys: set[str]) -> list[str]:
     """Render extra dict keys as XML, mirroring the HF template's render_extra_keys macro.
 
@@ -82,7 +93,7 @@ def _render_extra_keys(obj: dict[str, Any], handled_keys: set[str]) -> list[str]
         if key in handled_keys:
             continue
         if isinstance(value, (dict, list)):
-            lines.append(f"<{key}>{json.dumps(value)}</{key}>")
+            lines.append(f"<{key}>{_tojson(value)}</{key}>")
         else:
             lines.append(f"<{key}>{value!s}</{key}>")
     return lines
@@ -102,15 +113,18 @@ def _is_super(tokenizer) -> bool:
     """Does this checkpoint use the **Super** flavour of the shared Nano/Super
     template — i.e. the one whose Jinja defines the ``low_effort`` kwarg?
 
-    Nano and Super share one config (``nemotron-3``), so the model name is the
-    only signal that separates them. Detected by substring; unknown / fine-tuned
-    checkpoints default to ``False`` so ``low_effort`` is a no-op there —
-    matching how the Nano template silently ignores it.
+    Nano and Super share one config (``nemotron-3``). A tokenizer without a
+    template is recognised by its name. Otherwise ``low_effort`` does nothing,
+    as in the Nano template.
     """
-    return "super" in (getattr(tokenizer, "name_or_path", "") or "").lower()
+    template = getattr(tokenizer, "chat_template", None)
+    if isinstance(template, str):
+        return "low_effort" in template
+    name = getattr(tokenizer, "name_or_path", "") or ""
+    return "super" in name.rstrip("/").rsplit("/", 1)[-1].lower()
 
 
-class Nemotron3Renderer:
+class Nemotron3Renderer(TokenRenderer):
     """Deterministic message → token renderer for Nemotron-3 Nano / Super.
 
     The Ultra variant (distinct ``</think>`` glue) is the
@@ -171,28 +185,13 @@ class Nemotron3Renderer:
         # include <|endoftext|>. Both work with the same chat template.
         self._im_start = self._token_id("<|im_start|>")
         self._im_end = self._token_id("<|im_end|>")
-        self._endoftext = self._token_id("<|endoftext|>", optional=True)
+        self._endoftext = self._try_token_id("<|endoftext|>")
         self._think = self._token_id("<think>")
         self._think_end = self._token_id("</think>")
         self._tool_call = self._token_id("<tool_call>")
         self._tool_call_end = self._token_id("</tool_call>")
         self._tool_response = self._token_id("<tool_response>")
         self._tool_response_end = self._token_id("</tool_response>")
-
-    def _token_id(self, token: str, *, optional: bool = False) -> int | None:
-        tid = self._tokenizer.convert_tokens_to_ids(token)
-        if not isinstance(tid, int) or tid == self._tokenizer.unk_token_id:
-            if optional:
-                return None
-            raise AssertionError(
-                f"Special token {token!r} not found in tokenizer vocabulary"
-            )
-        return tid
-
-    def _encode(self, text: str) -> list[int]:
-        if not text:
-            return []
-        return self._tokenizer.encode(text, add_special_tokens=False)
 
     # ------------------------------------------------------------------
     # Content rendering
@@ -229,37 +228,30 @@ class Nemotron3Renderer:
         # envelope by unwrapping before formatting.
         if "function" in tool and isinstance(tool["function"], dict):
             tool = tool["function"]
-        lines = [
-            "<function>",
-            f"<name>{tool['name']}</name>",
-        ]
-        description = tool.get("description", "").strip()
-        if description:
+        lines = ["<function>", f"<name>{tool['name']}</name>"]
+        if "description" in tool:
+            description = str(tool["description"]).strip()
             lines.append(f"<description>{description}</description>")
         lines.append("<parameters>")
-        params = tool.get("parameters") or {}
-        if isinstance(params, dict) and "properties" in params:
-            for param_name, param_fields in params["properties"].items():
-                lines.append("<parameter>")
-                lines.append(f"<name>{param_name}</name>")
-                if "type" in param_fields:
-                    lines.append(f"<type>{param_fields['type']!s}</type>")
-                if "description" in param_fields:
-                    lines.append(
-                        f"<description>{param_fields['description'].strip()}</description>"
-                    )
-                if "enum" in param_fields:
-                    lines.append(f"<enum>{json.dumps(param_fields['enum'])}</enum>")
-                lines.extend(
-                    _render_extra_keys(
-                        param_fields, {"name", "type", "description", "enum"}
-                    )
-                )
-                lines.append("</parameter>")
-        if isinstance(params, dict):
-            lines.extend(_render_extra_keys(params, {"type", "properties", "required"}))
-        if isinstance(params, dict) and "required" in params:
-            lines.append(f"<required>{json.dumps(params['required'])}</required>")
+        params = tool.get("parameters")
+        params = params if isinstance(params, dict) else {}
+        properties = params.get("properties")
+        for name, schema in properties.items() if isinstance(properties, dict) else ():
+            # A schema can also be a bare ``true`` or ``false``.
+            schema = schema if isinstance(schema, dict) else {}
+            lines += ["<parameter>", f"<name>{name}</name>"]
+            if "type" in schema:
+                lines.append(f"<type>{schema['type']!s}</type>")
+            if "description" in schema:
+                description = str(schema["description"]).strip()
+                lines.append(f"<description>{description}</description>")
+            if "enum" in schema:
+                lines.append(f"<enum>{_tojson(schema['enum'])}</enum>")
+            lines += _render_extra_keys(schema, {"name", "type", "description", "enum"})
+            lines.append("</parameter>")
+        lines += _render_extra_keys(params, {"type", "properties", "required"})
+        if "required" in params:
+            lines.append(f"<required>{_tojson(params['required'])}</required>")
         lines.append("</parameters>")
         lines.extend(
             _render_extra_keys(tool, {"type", "name", "description", "parameters"})
@@ -313,47 +305,7 @@ class Nemotron3Renderer:
                 return -1
             return i + idx_offset
 
-        tokens: list[int] = []
-        indices: list[int] = []
-        sampled: list[bool] = []
-        content_mask: list[bool] = []
-
-        def emit_ids(
-            ids: list[int], msg_idx: int, *, is_sampled: bool, is_content: bool
-        ) -> None:
-            tokens.extend(ids)
-            indices.extend([msg_idx] * len(ids))
-            sampled.extend([is_sampled] * len(ids))
-            content_mask.extend([is_content] * len(ids))
-
-        def emit_special(
-            token_id: int, msg_idx: int, *, is_sampled: bool, is_content: bool
-        ) -> None:
-            tokens.append(token_id)
-            indices.append(msg_idx)
-            sampled.append(is_sampled)
-            content_mask.append(is_content)
-
-        def emit_text(
-            text: str, msg_idx: int, *, is_sampled: bool, is_content: bool
-        ) -> None:
-            emit_ids(
-                self._encode(text),
-                msg_idx,
-                is_sampled=is_sampled,
-                is_content=is_content,
-            )
-
-        def emit_text_segments(
-            segments: list[tuple[str, bool]], msg_idx: int, *, is_sampled: bool
-        ) -> None:
-            for tok_id, is_content in attribute_text_segments(
-                self._tokenizer, segments
-            ):
-                tokens.append(tok_id)
-                indices.append(msg_idx)
-                sampled.append(is_sampled)
-                content_mask.append(is_content)
+        out = TokenStream(self._tokenizer)
 
         # ── 1. System message + optional tools ──────────────────────
         first_is_system = messages[0].get("role") == "system"
@@ -362,7 +314,7 @@ class Nemotron3Renderer:
             # Nemotron 3: system prompt BEFORE tools block
             sys_idx = orig_idx(0) if first_is_system else -1
 
-            emit_special(self._im_start, sys_idx, is_sampled=False, is_content=False)
+            out.special(self._im_start, sys_idx)
 
             # Build system content: user's system text first, then tools.
             # The template emits ``system_message`` verbatim (no trim) and
@@ -391,20 +343,20 @@ class Nemotron3Renderer:
                 sys_segments.append((sys_content, True))
                 sys_segments.append(("\n\n", False))
             sys_segments.append((tools_block, False))
-            emit_text_segments(sys_segments, sys_idx, is_sampled=False)
-            emit_special(self._im_end, sys_idx, is_sampled=False, is_content=False)
-            emit_text("\n", sys_idx, is_sampled=False, is_content=False)
+            out.segments(sys_segments, sys_idx)
+            out.special(self._im_end, sys_idx)
+            out.text("\n", sys_idx)
 
         elif first_is_system:
             sys_idx = orig_idx(0)
             sys_content = self._render_content(messages[0].get("content"))
-            emit_special(self._im_start, sys_idx, is_sampled=False, is_content=False)
+            out.special(self._im_start, sys_idx)
             sys_segments2: list[tuple[str, bool]] = [("system\n", False)]
             if sys_content:
                 sys_segments2.append((sys_content, True))
-            emit_text_segments(sys_segments2, sys_idx, is_sampled=False)
-            emit_special(self._im_end, sys_idx, is_sampled=False, is_content=False)
-            emit_text("\n", sys_idx, is_sampled=False, is_content=False)
+            out.segments(sys_segments2, sys_idx)
+            out.special(self._im_end, sys_idx)
+            out.text("\n", sys_idx)
 
         # All Nemotron-3 variants (Nano / Super / Ultra) truncate historical
         # thinking on every assistant turn *before the last user message* —
@@ -434,9 +386,7 @@ class Nemotron3Renderer:
             elif role in ("user", "system"):
                 # The template renders a later system message through the
                 # user branch, under its own role header.
-                emit_special(
-                    self._im_start, msg_orig_idx, is_sampled=False, is_content=False
-                )
+                out.special(self._im_start, msg_orig_idx)
                 user_segments: list[tuple[str, bool]] = [(f"{role}\n", False)]
                 if content:
                     user_segments.append((content, True))
@@ -446,11 +396,9 @@ class Nemotron3Renderer:
                 # is template scaffold, not caller content → is_content=False.
                 if self._effort_hint and i == last_user_idx_norm:
                     user_segments.append((self._effort_hint, False))
-                emit_text_segments(user_segments, msg_orig_idx, is_sampled=False)
-                emit_special(
-                    self._im_end, msg_orig_idx, is_sampled=False, is_content=False
-                )
-                emit_text("\n", msg_orig_idx, is_sampled=False, is_content=False)
+                out.segments(user_segments, msg_orig_idx)
+                out.special(self._im_end, msg_orig_idx)
+                out.text("\n", msg_orig_idx)
 
             elif role == "assistant":
                 # Template: ``include_content = not (truncate_history_thinking
@@ -458,63 +406,45 @@ class Nemotron3Renderer:
                 include_content = (
                     not self.config.truncate_history_thinking or i >= last_user_idx_norm
                 )
+                start = len(out.token_ids)
                 self._render_assistant(
+                    out,
                     msg,
                     msg_orig_idx,
                     content,
                     include_content=include_content,
-                    emit_special=emit_special,
-                    emit_text=emit_text,
+                )
+                unmark_prefill(
+                    self._tokenizer,
+                    self._generation_prompt_ids(),
+                    out.token_ids,
+                    start,
+                    out.sampled_mask,
+                    out.is_content,
                 )
 
             elif role == "tool":
                 self._render_tool(
+                    out,
                     messages,
                     i,
                     content,
                     msg_orig_idx=msg_orig_idx,
                     auto_system_injected=auto_system_injected,
-                    emit_special=emit_special,
-                    emit_text=emit_text,
-                    emit_text_segments=emit_text_segments,
                 )
 
             else:
-                raise ValueError(f"Unexpected message role: {role}")
+                out.special(self._im_start, msg_orig_idx)
+                out.segments([(f"{role}\n", False), (content, True)], msg_orig_idx)
+                out.special(self._im_end, msg_orig_idx)
+                out.text("\n", msg_orig_idx)
 
         # ── 3. Generation prompt ────────────────────────────────────
         if add_generation_prompt:
-            emit_special(self._im_start, -1, is_sampled=False, is_content=False)
-            emit_text("assistant\n", -1, is_sampled=False, is_content=False)
-            if self.config.enable_thinking:
-                emit_special(self._think, -1, is_sampled=False, is_content=False)
-                emit_text("\n", -1, is_sampled=False, is_content=False)
-            else:
-                # Disable-thinking suffix: <think></think> with no trailing newlines
-                emit_special(self._think, -1, is_sampled=False, is_content=False)
-                emit_special(self._think_end, -1, is_sampled=False, is_content=False)
+            for token_id in self._generation_prompt_ids():
+                out.special(token_id)
 
-        return RenderedTokens(
-            token_ids=tokens,
-            message_indices=indices,
-            sampled_mask=sampled,
-            is_content=_content_mask_or_empty(self._tokenizer, content_mask),
-            message_roles=[m.get("role") or "" for m in original_messages],
-            message_tool_names=extract_message_tool_names(original_messages),
-        )
-
-    def render_ids(
-        self,
-        messages: list[Message],
-        *,
-        tools: list[ToolSpec] | None = None,
-        add_generation_prompt: bool = False,
-    ) -> list[int]:
-        return self.render(
-            messages,
-            tools=tools,
-            add_generation_prompt=add_generation_prompt,
-        ).token_ids
+        return out.rendered(original_messages)
 
     def parse_response(
         self,
@@ -600,57 +530,9 @@ class Nemotron3Renderer:
         if previous_ids is None:
             return None
 
-        ext: list[int] = []
-        ext_indices: list[int] = []
-        ext_sampled: list[bool] = []
-        ext_content: list[bool] = []
+        out = TokenStream(self._tokenizer, previous_ids)
 
-        # Bridge populates ``message_indices`` (relative to ``new_messages``)
-        # and ``sampled_mask`` (uniformly ``False`` — every token the
-        # bridge emits is template scaffolding for the next prompt, not
-        # something the model sampled). ``is_content`` follows the same
-        # rules as in :meth:`render` so consumers can walk the trajectory
-        # and read each step's own body mask.
-        def emit_special(
-            token_id: int,
-            msg_idx: int = -1,
-            *,
-            is_sampled: bool = False,
-            is_content: bool = False,
-        ) -> None:
-            ext.append(token_id)
-            ext_indices.append(msg_idx)
-            ext_sampled.append(is_sampled)
-            ext_content.append(is_content)
-
-        def emit_text(
-            text: str,
-            msg_idx: int = -1,
-            *,
-            is_sampled: bool = False,
-            is_content: bool = False,
-        ) -> None:
-            ids = self._encode(text)
-            ext.extend(ids)
-            ext_indices.extend([msg_idx] * len(ids))
-            ext_sampled.extend([is_sampled] * len(ids))
-            ext_content.extend([is_content] * len(ids))
-
-        def emit_text_segments(
-            segments: list[tuple[str, bool]],
-            msg_idx: int = -1,
-            *,
-            is_sampled: bool = False,
-        ) -> None:
-            for tok_id, is_content in attribute_text_segments(
-                self._tokenizer, segments
-            ):
-                ext.append(tok_id)
-                ext_indices.append(msg_idx)
-                ext_sampled.append(is_sampled)
-                ext_content.append(is_content)
-
-        emit_text("\n", -1)
+        out.text("\n")
 
         for i, msg in enumerate(new_messages):
             role = msg.get("role")
@@ -658,56 +540,50 @@ class Nemotron3Renderer:
             # verbatim (see :meth:`render`).
             content = self._render_content(msg.get("content"))
             if role == "user":
-                emit_special(self._im_start, i)
+                out.special(self._im_start, i)
                 user_segments: list[tuple[str, bool]] = [("user\n", False)]
                 if content:
                     user_segments.append((content, True))
-                emit_text_segments(user_segments, i)
-                emit_special(self._im_end, i)
-                emit_text("\n", i)
+                out.segments(user_segments, i)
+                out.special(self._im_end, i)
+                out.text("\n", i)
             elif role == "system":
-                emit_special(self._im_start, i)
+                out.special(self._im_start, i)
                 sys_segments: list[tuple[str, bool]] = [("system\n", False)]
                 if content:
                     sys_segments.append((content, True))
-                emit_text_segments(sys_segments, i)
-                emit_special(self._im_end, i)
-                emit_text("\n", i)
+                out.segments(sys_segments, i)
+                out.special(self._im_end, i)
+                out.text("\n", i)
             elif role == "tool":
                 self._render_tool(
+                    out,
                     new_messages,
                     i,
                     content,
                     msg_orig_idx=i,
                     auto_system_injected=False,
-                    emit_special=emit_special,
-                    emit_text=emit_text,
-                    emit_text_segments=emit_text_segments,
                 )
             else:
                 return None
 
         # Generation prompt.
-        emit_special(self._im_start, -1)
-        emit_text("assistant\n", -1)
-        if self.config.enable_thinking:
-            emit_special(self._think, -1)
-            emit_text("\n", -1)
-        else:
-            emit_special(self._think, -1)
-            emit_special(self._think_end, -1)
+        for token_id in self._generation_prompt_ids():
+            out.special(token_id)
 
-        total_len = len(previous_ids) + len(ext)
-        return RenderedTokens(
-            token_ids=previous_ids + ext,
-            message_indices=[-1] * len(previous_ids) + ext_indices,
-            sampled_mask=[False] * total_len,
-            is_content=_content_mask_or_empty(
-                self._tokenizer, [False] * len(previous_ids) + ext_content
-            ),
-            message_roles=[m.get("role") or "" for m in new_messages],
-            message_tool_names=extract_message_tool_names(new_messages),
+        return out.rendered(new_messages)
+
+    def _generation_prompt_ids(self) -> list[int]:
+        # Without thinking the empty block has no newlines.
+        after_think = (
+            self._encode("\n") if self.config.enable_thinking else [self._think_end]
         )
+        return [
+            self._im_start,
+            *self._encode("assistant\n"),
+            self._think,
+            *after_think,
+        ]
 
     # ------------------------------------------------------------------
     # Assistant message rendering
@@ -715,13 +591,12 @@ class Nemotron3Renderer:
 
     def _render_assistant(
         self,
+        out: TokenStream,
         msg: Message,
         msg_idx: int,
         content: str,
         *,
         include_content: bool,
-        emit_special,
-        emit_text,
     ) -> None:
         # ``<|im_start|>assistant\n`` is template-injected scaffolding —
         # at inference the chat template emits these as the generation
@@ -729,8 +604,8 @@ class Nemotron3Renderer:
         # as ``is_sampled=False`` keeps the SFT loss mask aligned with
         # what the model would actually have produced. On assistant the
         # invariant ``is_content == sampled_mask`` holds.
-        emit_special(self._im_start, msg_idx, is_sampled=False, is_content=False)
-        emit_text("assistant\n", msg_idx, is_sampled=False, is_content=False)
+        out.special(self._im_start, msg_idx)
+        out.text("assistant\n", msg_idx)
 
         # Build the body (everything between ``assistant\n`` and ``<|im_end|>``)
         # as a single string mirroring the chat template's own string algebra,
@@ -742,9 +617,9 @@ class Nemotron3Renderer:
         # model's stop signal (sampled), and the inter-turn ``\n`` is not.
         body = self._assistant_body(msg, content, include_content=include_content)
         if body:
-            emit_text(body, msg_idx, is_sampled=True, is_content=True)
-        emit_special(self._im_end, msg_idx, is_sampled=True, is_content=True)
-        emit_text("\n", msg_idx, is_sampled=False, is_content=False)
+            out.text(body, msg_idx, is_sampled=True, is_content=True)
+        out.special(self._im_end, msg_idx, is_sampled=True, is_content=True)
+        out.text("\n", msg_idx)
 
     def _assistant_body(
         self, msg: Message, raw_content: str, *, include_content: bool
@@ -764,7 +639,7 @@ class Nemotron3Renderer:
         #    the reasoning), else prepend an empty <think></think> only when
         #    the content carries no inline think tags of its own (which are
         #    passed through verbatim, like the template).
-        reasoning = msg.get("reasoning_content")
+        reasoning = message_reasoning(msg)
         if isinstance(reasoning, str) and reasoning.strip():
             if ultra:
                 content = "<think>\n" + reasoning + "</think>" + raw_content
@@ -820,8 +695,8 @@ class Nemotron3Renderer:
         # per-argument rendering below still works.
         if isinstance(arguments, str):
             try:
-                arguments = json.loads(arguments)
-            except json.JSONDecodeError:
+                arguments = load_json(arguments)
+            except ValueError:
                 arguments = {}
         parts = ["<tool_call>\n<function=" + name + ">\n"]
         if isinstance(arguments, dict):
@@ -842,15 +717,13 @@ class Nemotron3Renderer:
 
     def _render_tool(
         self,
+        out: TokenStream,
         messages: list[Message],
         msg_idx: int,
         content: str,
         *,
         msg_orig_idx: int,
         auto_system_injected: bool,
-        emit_special,
-        emit_text,
-        emit_text_segments,
     ) -> None:
         # Tool messages are conversation history injected by the runtime
         # between assistant turns — the model never samples any of these
@@ -864,22 +737,20 @@ class Nemotron3Renderer:
         oi = msg_orig_idx
 
         if not prev_is_tool:
-            emit_special(self._im_start, oi, is_sampled=False, is_content=False)
-            emit_text("user\n", oi, is_sampled=False, is_content=False)
+            out.special(self._im_start, oi)
+            out.text("user\n", oi)
         # else: the previous tool's trailing \n already provides the
         # separator into this block.
 
-        emit_special(self._tool_response, oi, is_sampled=False, is_content=False)
-        emit_text_segments(
-            [("\n", False), (content, True), ("\n", False)], oi, is_sampled=False
-        )
-        emit_special(self._tool_response_end, oi, is_sampled=False, is_content=False)
+        out.special(self._tool_response, oi)
+        out.segments([("\n", False), (content, True), ("\n", False)], oi)
+        out.special(self._tool_response_end, oi)
         # Nemotron 3: trailing \n after </tool_response>
-        emit_text("\n", oi, is_sampled=False, is_content=False)
+        out.text("\n", oi)
 
         if not next_is_tool:
-            emit_special(self._im_end, oi, is_sampled=False, is_content=False)
-            emit_text("\n", oi, is_sampled=False, is_content=False)
+            out.special(self._im_end, oi)
+            out.text("\n", oi)
 
 
 class Nemotron3UltraRenderer(Nemotron3Renderer):
@@ -921,7 +792,7 @@ class Nemotron35Renderer(Nemotron3Renderer):
     ):
         super().__init__(tokenizer, config)
         self._processor = processor
-        self._image = self._token_id("<image>", optional=True)
+        self._image = self._try_token_id("<image>")
 
     @property
     def mm_token_type_id_map(self) -> dict[int, int]:
@@ -956,18 +827,6 @@ class Nemotron35Renderer(Nemotron3Renderer):
         )
         return self._processor
 
-    @staticmethod
-    def _is_image_part(item: Any) -> bool:
-        return _is_image_part(item) or (
-            isinstance(item, dict) and item.get("type") == "input_image"
-        )
-
-    @staticmethod
-    def _image_source(part: dict[str, Any]) -> dict[str, Any]:
-        if "input_image" not in part:
-            return part
-        return {**part, "image": part["input_image"]}
-
     @classmethod
     def _logical_multimodal_content(
         cls, content: list[Any]
@@ -979,9 +838,7 @@ class Nemotron35Renderer(Nemotron3Renderer):
             or (isinstance(item, dict) and item.get("type") in ("text", "input_text"))
         )
         image_parts = [
-            item
-            for item in content
-            if isinstance(item, dict) and cls._is_image_part(item)
+            item for item in content if isinstance(item, dict) and _is_image_part(item)
         ]
         emit_structured_images = "<image>" not in text
         rendered: list[str] = []
@@ -991,7 +848,7 @@ class Nemotron35Renderer(Nemotron3Renderer):
                 rendered.append(item)
             elif not isinstance(item, dict):
                 raise ValueError(f"Unexpected content item: {item}")
-            elif cls._is_image_part(item):
+            elif _is_image_part(item):
                 image_index += 1
                 if emit_structured_images:
                     if len(image_parts) > 1:
@@ -1008,20 +865,13 @@ class Nemotron35Renderer(Nemotron3Renderer):
 
     @staticmethod
     def _load_image(part: dict[str, Any]):
-        source = Nemotron35Renderer._image_source(part)
-        if "image" in source:
-            raw = source["image"]
-        elif "image_url" in source:
-            image_url = source.get("image_url")
-            raw = image_url.get("url") if isinstance(image_url, dict) else image_url
-        else:
-            raw = source.get("url") or source.get("path")
+        raw = _image_source(part)
         if isinstance(raw, str) and not raw.startswith("data:image/"):
             raise ValueError(
                 "Nemotron 3.5 accepts in-memory images or data:image URIs; "
                 "network and filesystem image sources are disabled."
             )
-        return _load_pil_image(source)
+        return _load_pil_image(part)
 
     def _process_image(self, part: dict[str, Any]) -> tuple[dict[str, Any], int, str]:
         self._image_token_id()
@@ -1048,14 +898,17 @@ class Nemotron35Renderer(Nemotron3Renderer):
         messages: list[Message],
         *,
         process_multimodal: bool,
-    ) -> tuple[list[Message], list[tuple[dict[str, Any], int, str]]]:
+    ) -> tuple[
+        list[Message], list[tuple[dict[str, Any], int, str]], list[dict[str, Any]]
+    ]:
         transformed: list[Message] = []
+        raw_images: list[dict[str, Any]] = []
         processed_images: list[tuple[dict[str, Any], int, str]] = []
         for message in messages:
             copied = dict(message)
             content = message.get("content")
             if isinstance(content, list) and any(
-                self._is_image_part(item) for item in content
+                _is_image_part(item) for item in content
             ):
                 logical_content, image_parts = self._logical_multimodal_content(content)
                 if process_multimodal:
@@ -1064,9 +917,11 @@ class Nemotron35Renderer(Nemotron3Renderer):
                         logical_content, [item[1] for item in current_images]
                     )
                     processed_images.extend(current_images)
+                else:
+                    raw_images.extend(image_parts)
                 copied["content"] = logical_content
             transformed.append(copied)
-        return transformed, processed_images
+        return transformed, processed_images, raw_images
 
     def render(
         self,
@@ -1076,7 +931,7 @@ class Nemotron35Renderer(Nemotron3Renderer):
         add_generation_prompt: bool = False,
         process_multimodal: bool = True,
     ) -> RenderedTokens:
-        transformed, processed_images = self._transform_multimodal_messages(
+        transformed, processed_images, raw_images = self._transform_multimodal_messages(
             messages, process_multimodal=process_multimodal
         )
 
@@ -1085,6 +940,17 @@ class Nemotron35Renderer(Nemotron3Renderer):
             tools=tools,
             add_generation_prompt=add_generation_prompt,
         )
+        if raw_images:
+            offsets = [i for i, t in enumerate(rendered.token_ids) if t == self._image]
+            if len(offsets) != len(raw_images):
+                raise ValueError(
+                    "Nemotron image content must contain one <image> placeholder per image."
+                )
+            media = [
+                MediaPlaceholder("image", offset, part)
+                for offset, part in zip(offsets, raw_images)
+            ]
+            return replace(rendered, media=media)
         if not processed_images:
             return rendered
 
@@ -1139,7 +1005,7 @@ class Nemotron35Renderer(Nemotron3Renderer):
     ) -> RenderedTokens | None:
         has_new_images = any(
             isinstance(message.get("content"), list)
-            and any(self._is_image_part(item) for item in message["content"])
+            and any(_is_image_part(item) for item in message["content"])
             for message in new_messages
         )
         if has_new_images or (

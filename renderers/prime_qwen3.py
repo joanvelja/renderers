@@ -12,19 +12,20 @@ from renderers.base import (
     Message,
     ParsedResponse,
     RenderedTokens,
-    ToolSpec,
     Tokenizer,
-    _content_mask_or_empty,
-    _get_offset_tokenizer,
+    ToolSpec,
     attribute_text_segments,
     extract_message_tool_names,
+    load_json,
+    message_reasoning,
     reject_assistant_in_extension,
     resolve_thinking_retention,
     should_rerender_for_thinking_retention,
     trim_to_turn_close,
 )
-from renderers.configs import PrimeQwen3RendererConfig
+from renderers.configs import Intellect3RendererConfig, PrimeQwen3RendererConfig
 from renderers.parsing import parse_qwen35
+from renderers.stream import TokenRenderer
 
 _DEFAULT_TOOL_SYSTEM = "You are Qwen, a helpful AI assistant that can interact with a computer to solve tasks."
 _TOOLS_HEADER = "\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>"
@@ -129,6 +130,7 @@ class _TokenBuilder:
         self.message_indices: list[int] = []
         self.sampled_mask: list[bool] = []
         self.is_content: list[bool] = []
+        self.masks_known = True
 
     def emit_special(
         self,
@@ -166,7 +168,9 @@ class _TokenBuilder:
         *,
         sampled: bool,
     ) -> None:
-        for token_id, content in attribute_text_segments(self.tokenizer, segments):
+        tokens = attribute_text_segments(self.tokenizer, segments)
+        self.masks_known &= tokens.has_content_attribution
+        for token_id, content in tokens:
             self.token_ids.append(token_id)
             self.message_indices.append(message_index)
             self.sampled_mask.append(sampled)
@@ -177,7 +181,9 @@ class _TokenBuilder:
         segments: list[tuple[str, bool]],
         message_index: int,
     ) -> None:
-        for token_id, content in attribute_text_segments(self.tokenizer, segments):
+        tokens = attribute_text_segments(self.tokenizer, segments)
+        self.masks_known &= tokens.has_content_attribution
+        for token_id, content in tokens:
             self.token_ids.append(token_id)
             self.message_indices.append(message_index)
             self.sampled_mask.append(content)
@@ -190,8 +196,11 @@ class _TokenBuilder:
         self.is_content.extend([False] * len(token_ids))
 
 
-class PrimeQwen3Renderer:
+class PrimeQwen3Renderer(TokenRenderer):
     """Renderer for PrimeIntellect/Qwen3-0.6B and Qwen3-1.7B."""
+
+    _default_tool_system = _DEFAULT_TOOL_SYSTEM
+    _prompt_opens_think = False
 
     @property
     def is_prefix_stable(self) -> bool:
@@ -201,7 +210,7 @@ class PrimeQwen3Renderer:
     def __init__(
         self,
         tokenizer: Tokenizer,
-        config: PrimeQwen3RendererConfig | None = None,
+        config: PrimeQwen3RendererConfig | Intellect3RendererConfig | None = None,
     ):
         self._tokenizer = tokenizer
         self.config = config or PrimeQwen3RendererConfig()
@@ -219,13 +228,6 @@ class PrimeQwen3Renderer:
         self._tool_call_end = self._token_id("</tool_call>")
         self._tool_response = self._token_id("<tool_response>")
         self._tool_response_end = self._token_id("</tool_response>")
-
-    def _token_id(self, token: str) -> int:
-        token_id = self._tokenizer.convert_tokens_to_ids(token)
-        assert isinstance(token_id, int) and token_id != self._tokenizer.unk_token_id, (
-            f"Token {token!r} not found in tokenizer vocabulary"
-        )
-        return token_id
 
     @staticmethod
     def _content(message: Message) -> str:
@@ -262,7 +264,7 @@ class PrimeQwen3Renderer:
             if first_is_system:
                 system_segments.append((self._content(messages[0]), True))
             else:
-                system_segments.append((_DEFAULT_TOOL_SYSTEM, False))
+                system_segments.append((self._default_tool_system, False))
 
             if tools:
                 tools_text = _TOOLS_HEADER
@@ -324,12 +326,8 @@ class PrimeQwen3Renderer:
         return RenderedTokens(
             token_ids=builder.token_ids,
             message_indices=builder.message_indices,
-            sampled_mask=(
-                builder.sampled_mask
-                if _get_offset_tokenizer(self._tokenizer) is not None
-                else []
-            ),
-            is_content=_content_mask_or_empty(self._tokenizer, builder.is_content),
+            sampled_mask=builder.sampled_mask if builder.masks_known else [],
+            is_content=builder.is_content if builder.masks_known else [],
             message_roles=[message.get("role") or "" for message in messages],
             message_tool_names=extract_message_tool_names(messages),
         )
@@ -379,33 +377,15 @@ class PrimeQwen3Renderer:
             content=False,
         )
 
-        if "reasoning_content" in message:
+        reasoning = message_reasoning(message)
+        if reasoning is not None or "reasoning_content" in message:
             builder.emit_text(
                 "assistant\n",
                 message_index,
                 sampled=False,
                 content=False,
             )
-            builder.emit_special(
-                self._think,
-                message_index,
-                sampled=True,
-                content=True,
-            )
-            reasoning = message.get("reasoning_content")
-            if reasoning:
-                builder.emit_text(
-                    str(reasoning).strip(),
-                    message_index,
-                    sampled=True,
-                    content=True,
-                )
-            builder.emit_special(
-                self._think_end,
-                message_index,
-                sampled=True,
-                content=True,
-            )
+            self._render_reasoning(reasoning, message_index, builder)
             if content.strip():
                 builder.emit_text(
                     "\n" + content.strip(),
@@ -432,6 +412,38 @@ class PrimeQwen3Renderer:
             content=False,
         )
 
+    def _render_reasoning(
+        self,
+        reasoning: str | None,
+        message_index: int,
+        builder: _TokenBuilder,
+    ) -> None:
+        # What the prompt already wrote is not sampled.
+        sampled = not self._prompt_opens_think
+        builder.emit_special(
+            self._think, message_index, sampled=sampled, content=sampled
+        )
+        builder.emit_text(
+            str(reasoning or "").strip(),
+            message_index,
+            sampled=True,
+            content=True,
+        )
+        builder.emit_special(self._think_end, message_index, sampled=True, content=True)
+
+    def _render_before_tool_calls(
+        self,
+        message: Message,
+        message_index: int,
+        builder: _TokenBuilder,
+    ) -> None:
+        content = message.get("content")
+        trimmed_content = content.strip() if isinstance(content, str) else ""
+        opener_segments = [("assistant\n", False)]
+        if trimmed_content:
+            opener_segments.append((trimmed_content + "\n\n", True))
+        builder.emit_assistant_segments(opener_segments, message_index)
+
     def _render_assistant_tool_calls(
         self,
         message: Message,
@@ -444,12 +456,7 @@ class PrimeQwen3Renderer:
             sampled=False,
             content=False,
         )
-        content = message.get("content")
-        trimmed_content = content.strip() if isinstance(content, str) else ""
-        opener_segments = [("assistant\n", False)]
-        if trimmed_content:
-            opener_segments.append((trimmed_content + "\n\n", True))
-        builder.emit_assistant_segments(opener_segments, message_index)
+        self._render_before_tool_calls(message, message_index, builder)
 
         tool_calls = message.get("tool_calls") or []
         for tool_call_index, tool_call in enumerate(tool_calls):
@@ -474,8 +481,8 @@ class PrimeQwen3Renderer:
                 # degrade malformed payloads to no parameters like Qwen3.5.
                 if isinstance(arguments, str):
                     try:
-                        arguments = json.loads(arguments)
-                    except json.JSONDecodeError:
+                        arguments = load_json(arguments)
+                    except ValueError:
                         arguments = {}
                 if not isinstance(arguments, Mapping):
                     arguments = {}
@@ -604,19 +611,8 @@ class PrimeQwen3Renderer:
             sampled=False,
             content=False,
         )
-
-    def render_ids(
-        self,
-        messages: list[Message],
-        *,
-        tools: list[ToolSpec] | None = None,
-        add_generation_prompt: bool = False,
-    ) -> list[int]:
-        return self.render(
-            messages,
-            tools=tools,
-            add_generation_prompt=add_generation_prompt,
-        ).token_ids
+        if self._prompt_opens_think:
+            builder.emit_special(self._think, -1, sampled=False, content=False)
 
     def parse_response(
         self,
@@ -625,7 +621,7 @@ class PrimeQwen3Renderer:
         tools: list[ToolSpec] | None = None,
         prompt_ids: list[int] | None = None,
     ) -> ParsedResponse:
-        return parse_qwen35(
+        parsed = parse_qwen35(
             self._tokenizer,
             token_ids,
             stop_ids={self._im_end, self._endoftext},
@@ -640,6 +636,9 @@ class PrimeQwen3Renderer:
                 stop_ids=set(self.get_stop_token_ids()),
             ),
         )
+        # Prime's template supplies the separator and strips content on render.
+        parsed.content = parsed.content.strip()
+        return parsed
 
     def get_stop_token_ids(self) -> list[int]:
         return [self._im_end, self._endoftext]
@@ -716,12 +715,8 @@ class PrimeQwen3Renderer:
         return RenderedTokens(
             token_ids=builder.token_ids,
             message_indices=builder.message_indices,
-            sampled_mask=(
-                builder.sampled_mask
-                if _get_offset_tokenizer(self._tokenizer) is not None
-                else []
-            ),
-            is_content=_content_mask_or_empty(self._tokenizer, builder.is_content),
+            sampled_mask=builder.sampled_mask if builder.masks_known else [],
+            is_content=builder.is_content if builder.masks_known else [],
             message_roles=[message.get("role") or "" for message in new_messages],
             message_tool_names=extract_message_tool_names(new_messages),
         )

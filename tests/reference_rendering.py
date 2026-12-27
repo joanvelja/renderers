@@ -2,8 +2,9 @@
 
 The oracle is selected from the resolved renderer, not assumed to be Hugging
 Face ``apply_chat_template``. Most checkpoints currently route to that adapter,
-DeepSeek V4 routes to its shipped Python-encoder contract, and GPT-OSS routes to
-Harmony. ``render_reference`` is the single invocation path for all three.
+DeepSeek V4 routes to its shipped Python-encoder contract, GPT-OSS to Harmony,
+and Inkling to Thinking Machines' ``tml-renderers``. ``render_reference`` is the
+single invocation path for all of them.
 
 The compact DSV4 implementation below is deliberately test-side and independent
 of ``renderers.deepseek_v4``.  It mirrors the public chat/tool branches of the
@@ -18,10 +19,14 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 from types import MappingProxyType
 from typing import Any, Protocol
 
+import pytest
+
 from renderers.base import MODEL_RENDERER_MAP
+from renderers.configs import INKLING2_EFFORT_MAP
 
 
 DEEPSEEK_V4_MODEL = "deepseek-ai/DeepSeek-V4-Flash-0731"
@@ -419,6 +424,28 @@ def _render_hugging_face(
     return list(result)
 
 
+def _render_json_arguments(
+    tokenizer: Any,
+    messages: list[dict[str, Any]],
+    **kwargs: Any,
+) -> list[int]:
+    """For templates that concatenate message fields and so need strings.
+
+    Tool-call arguments are passed as JSON text and null content as "".
+    """
+    messages = copy.deepcopy(messages)
+    for message in messages:
+        if message.get("content") is None:
+            message["content"] = ""
+        for call in message.get("tool_calls") or []:
+            function = call["function"]
+            if not isinstance(function["arguments"], str):
+                function["arguments"] = json.dumps(
+                    function["arguments"], ensure_ascii=False
+                )
+    return _render_hugging_face(tokenizer, messages, **kwargs)
+
+
 def _render_deepseek_v4(
     tokenizer: Any,
     messages: list[dict[str, Any]],
@@ -436,6 +463,13 @@ def _render_deepseek_v4(
     if kwargs:
         raise TypeError(f"Unsupported DeepSeek V4 reference kwargs: {sorted(kwargs)}")
     return list(tokenizer.encode(text, add_special_tokens=False))
+
+
+@lru_cache(maxsize=1)
+def _harmony_encoding():
+    from openai_harmony import HarmonyEncodingName, load_harmony_encoding
+
+    return load_harmony_encoding(HarmonyEncodingName.HARMONY_GPT_OSS)
 
 
 def _harmony_tool_description(tool: Mapping[str, Any]):
@@ -477,89 +511,88 @@ def _harmony_messages(
             conversation_start_date or datetime.now().strftime("%Y-%m-%d")
         )
     )
+    # Only a leading system or developer message joins the tools.
+    first = 1 if messages[0]["role"] in {"system", "developer"} else 0
+    instructions = messages[0].get("content") if first else None
     out = [Message.from_role_and_content(Role.SYSTEM, system)]
-    first_system = next(
-        (
-            index
-            for index, message in enumerate(messages)
-            if message["role"] == "system"
-        ),
-        None,
-    )
-    if first_system is not None or tools:
+    if instructions or tools:
         developer = DeveloperContent.new()
-        if first_system is not None and messages[first_system].get("content"):
-            developer = developer.with_instructions(messages[first_system]["content"])
+        if instructions:
+            developer = developer.with_instructions(instructions)
         if tools:
             developer = developer.with_function_tools(
                 [_harmony_tool_description(tool) for tool in tools]
             )
         out.append(Message.from_role_and_content(Role.DEVELOPER, developer))
 
-    for index, message in enumerate(messages):
-        if index == first_system:
-            continue
+    called: dict[str, str] = {}
+    for message in messages[first:]:
         role = message["role"]
         content = message.get("content") or ""
         if role == "user":
             out.append(Message.from_role_and_content(Role.USER, content))
-            continue
-        if role in {"system", "developer"}:
-            developer = DeveloperContent.new().with_instructions(content)
-            out.append(Message.from_role_and_content(Role.DEVELOPER, developer))
-            continue
-        if role == "tool":
-            name = message.get("name") or "unknown"
-            if not name.startswith("functions."):
-                name = f"functions.{name}"
-            tool_message = Message.from_author_and_content(
-                Author.new(Role.TOOL, name), content
-            )
-            out.append(
-                tool_message.with_recipient("assistant").with_channel("commentary")
-            )
-            continue
-        if role != "assistant":
-            raise AssertionError(f"Harmony oracle does not support role={role!r}")
-
-        tool_calls = message.get("tool_calls") or []
-        later_final = any(
-            later.get("role") == "assistant"
-            and not later.get("tool_calls")
-            and bool(later.get("content"))
-            for later in messages[index + 1 :]
-        )
-        reasoning = message.get("reasoning_content")
-        if reasoning and tool_calls and not later_final:
-            out.append(
-                Message.from_role_and_content(Role.ASSISTANT, reasoning).with_channel(
-                    "analysis"
-                )
-            )
-        if content:
-            out.append(
-                Message.from_role_and_content(Role.ASSISTANT, content).with_channel(
-                    "final"
-                )
-            )
-        for tool_call in tool_calls:
-            fn = tool_call.get("function", tool_call)
-            arguments = fn.get("arguments", {})
-            if not isinstance(arguments, str):
-                arguments = json.dumps(arguments, ensure_ascii=False)
-            name = fn.get("name", "")
+        elif role in {"system", "developer"}:
+            if message.get("content") is not None:
+                developer = DeveloperContent.new().with_instructions(content)
+                out.append(Message.from_role_and_content(Role.DEVELOPER, developer))
+        elif role == "tool":
+            name = message.get("name") or called.get(message.get("tool_call_id") or "")
+            name = name or called.get("", "unknown")
             if not name.startswith("functions."):
                 name = f"functions.{name}"
             out.append(
-                Message.from_role_and_content(Role.ASSISTANT, arguments)
+                Message.from_author_and_content(Author.new(Role.TOOL, name), content)
+                .with_recipient("assistant")
                 .with_channel("commentary")
-                .with_recipient(name)
             )
-        if not content and not tool_calls and not reasoning:
-            out.append(
-                Message.from_role_and_content(Role.ASSISTANT, "").with_channel("final")
+        elif role != "assistant":
+            raise AssertionError(f"Harmony oracle does not support role={role!r}")
+        else:
+            tool_calls = message.get("tool_calls") or []
+            reasoning = next(
+                (
+                    message[key]
+                    for key in ("reasoning_content", "thinking", "reasoning")
+                    if message.get(key) is not None
+                ),
+                None,
             )
-    return out
+            if reasoning:
+                out.append(
+                    Message.from_role_and_content(
+                        Role.ASSISTANT, reasoning
+                    ).with_channel("analysis")
+                )
+            if content or not (reasoning or tool_calls):
+                out.append(
+                    Message.from_role_and_content(Role.ASSISTANT, content).with_channel(
+                        "commentary" if tool_calls else "final"
+                    )
+                )
+            for tool_call in tool_calls:
+                fn = tool_call.get("function", tool_call)
+                arguments = fn.get("arguments", {})
+                if not isinstance(arguments, str):
+                    arguments = json.dumps(arguments, ensure_ascii=False)
+                name = fn.get("name", "")
+                called[tool_call.get("id") or ""] = called[""] = name
+                if not name.startswith("functions."):
+                    name = f"functions.{name}"
+                out.append(
+                    Message.from_role_and_content(Role.ASSISTANT, arguments)
+                    .with_channel("commentary")
+                    .with_recipient(name)
+                    .with_content_type("json")
+                )
+
+    # vLLM's auto_drop_analysis_messages: an answer ends the need for reasoning.
+    # The library does so only up to the first answer.
+    answers = [i for i, message in enumerate(out) if message.channel == "final"]
+    return [
+        message
+        for i, message in enumerate(out)
+        if message.channel != "analysis" or not answers or i > answers[-1]
+    ]
 
 
 def _render_harmony(
@@ -568,12 +601,7 @@ def _render_harmony(
     **kwargs: Any,
 ) -> list[int]:
     del tokenizer
-    from openai_harmony import (
-        Conversation,
-        HarmonyEncodingName,
-        Role,
-        load_harmony_encoding,
-    )
+    from openai_harmony import Conversation, Role
 
     kwargs = dict(kwargs)
     add_generation_prompt = kwargs.pop("add_generation_prompt")
@@ -583,7 +611,7 @@ def _render_harmony(
     if kwargs:
         raise TypeError(f"Unsupported Harmony reference kwargs: {sorted(kwargs)}")
 
-    encoder = load_harmony_encoding(HarmonyEncodingName.HARMONY_GPT_OSS)
+    encoder = _harmony_encoding()
     conversation = Conversation.from_messages(
         _harmony_messages(
             messages,
@@ -602,11 +630,51 @@ def _render_harmony(
     return encoder.render_conversation_for_training(conversation)
 
 
+def _render_tml(
+    tokenizer: Any,
+    messages: list[dict[str, Any]],
+    **kwargs: Any,
+) -> list[int]:
+    tml = pytest.importorskip(
+        "tml_renderers", reason="Install tml-renderers==0.4.2 to run reference parity"
+    )
+    kwargs = dict(kwargs)
+    add_generation_prompt = kwargs.pop("add_generation_prompt")
+    tools = kwargs.pop("tools", None)
+    effort = kwargs.pop("reasoning_effort", 0.9)
+    if kwargs:
+        raise TypeError(f"Unsupported tml-renderers kwargs: {sorted(kwargs)}")
+
+    # It knows only one of the keys that ``apply_chat_template`` accepts.
+    messages = copy.deepcopy(messages)
+    for message in messages:
+        for key in ("thinking", "reasoning"):
+            value = message.pop(key, None)
+            if message.get("reasoning_content") is None and value is not None:
+                message["reasoning_content"] = value
+
+    first_generation = "Inkling-2" not in tokenizer.name_or_path
+    renderer = tml.renderers.Inkling if first_generation else tml.renderers.Inkling2
+    spans, _ = renderer(
+        effort=INKLING2_EFFORT_MAP[effort] if isinstance(effort, str) else effort
+    ).render_for_completion(
+        tml.chat.MessageList.from_openai_chat_dicts(messages, tools=tools or None)
+    )
+    ids = [token for span in spans for token in span.span.int_tokens]
+    # It leaves the first token of the turn to the model. Our prompt for the
+    # first generation contains it, as the chat template's does.
+    if add_generation_prompt and first_generation:
+        ids.append(tokenizer.convert_tokens_to_ids("<|message_model|>"))
+    return ids
+
+
 REFERENCE_ORACLES: Mapping[str, ReferenceOracle] = MappingProxyType(
     {
         "hugging-face": ReferenceOracle("hugging-face", _render_hugging_face),
+        "json-arguments": ReferenceOracle("json-arguments", _render_json_arguments),
         "deepseek-v4": ReferenceOracle("deepseek-v4", _render_deepseek_v4),
         "harmony": ReferenceOracle("harmony", _render_harmony),
+        "tml-renderers": ReferenceOracle("tml-renderers", _render_tml),
     }
 )
 """All available reference implementations, keyed by stable oracle name."""
@@ -615,11 +683,15 @@ DEFAULT_REFERENCE_ORACLE = "hugging-face"
 
 RENDERER_ORACLE_ROUTES: Mapping[str, str] = MappingProxyType(
     {
+        "deepseek-r1": "json-arguments",
+        "deepseek-r1-0528": "json-arguments",
         "deepseek-v4": "deepseek-v4",
         "gpt-oss": "harmony",
+        "inkling": "tml-renderers",
+        "inkling-2": "tml-renderers",
     }
 )
-"""Renderer families whose canonical reference is not a Jinja template."""
+"""Renderer families whose reference is not the plain Jinja template."""
 
 
 def reference_oracle_for_renderer(renderer_name: str) -> str:
@@ -629,8 +701,7 @@ def reference_oracle_for_renderer(renderer_name: str) -> str:
 
 def reference_oracle_for_model(model_name: str) -> str:
     """Resolve a canonical model through the production renderer routing map."""
-    renderer_name = MODEL_RENDERER_MAP.get(model_name, "default")
-    return reference_oracle_for_renderer(renderer_name)
+    return reference_oracle_for_renderer(MODEL_RENDERER_MAP.get(model_name, ""))
 
 
 def render_reference(

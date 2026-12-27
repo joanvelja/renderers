@@ -55,11 +55,13 @@ from renderers.base import (
     Tokenizer,
     ToolCallParseStatus,
     ToolSpec,
+    message_reasoning,
     reject_assistant_in_extension,
     resolve_thinking_retention,
     should_rerender_for_thinking_retention,
 )
 from renderers.configs import Intellect4RendererConfig
+from renderers.stream import TokenRenderer
 
 BOS = "<｜begin▁of▁sentence｜>"
 EOS = "<｜end▁of▁sentence｜>"
@@ -152,13 +154,41 @@ def _argument_text(value: Any) -> str:
     return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
 
 
-def _is_string_schema(schema: Any) -> bool:
+def _json_type(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return "string"
+
+
+def _schema_types(schema: Any) -> set[str] | None:
+    """JSON types a parameter schema admits by ``type`` or ``anyOf``/``oneOf``;
+    ``None`` if it admits any."""
     if not isinstance(schema, Mapping):
-        return False
+        return None
     kind = schema.get("type")
-    if isinstance(kind, list):
-        return [k for k in kind if k != "null"] == ["string"]
-    return kind == "string"
+    if isinstance(kind, (str, list)):
+        types = {kind} if isinstance(kind, str) else set(kind)
+    else:
+        branches = schema.get("anyOf") or schema.get("oneOf")
+        if not isinstance(branches, list) or not branches:
+            return None
+        types = set()
+        for branch in branches:
+            branch_types = _schema_types(branch)
+            if branch_types is None:
+                return None
+            types |= branch_types
+    return types | {"integer"} if "number" in types else types
 
 
 class _Violation(Exception):
@@ -215,9 +245,8 @@ class _Builder:
         )
 
 
-class Intellect4Renderer:
+class Intellect4Renderer(TokenRenderer):
     config_class = Intellect4RendererConfig
-    supports_tools = True
     is_prefix_stable = True
     # ``bridge_to_next_turn`` takes ``previous_tool_call_ids``; callers that hold
     # the previous assistant message should pass its tool-call IDs.
@@ -288,17 +317,6 @@ class Intellect4Renderer:
         if in_environment:
             builder.special(self._close["environment"], -1)
         return builder.build(messages, tool_names)
-
-    def render_ids(
-        self,
-        messages: list[Message],
-        *,
-        tools: list[ToolSpec] | None = None,
-        add_generation_prompt: bool = False,
-    ) -> list[int]:
-        return self.render(
-            messages, tools=tools, add_generation_prompt=add_generation_prompt
-        ).token_ids
 
     def _field(
         self,
@@ -377,7 +395,7 @@ class Intellect4Renderer:
     def _render_assistant(
         self, message: Message, index: int, builder: _Builder
     ) -> None:
-        reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
+        reasoning = message_reasoning(message) or message.get("reasoning") or ""
         builder.text(reasoning, index, sampled=True)
         content = _text(message)
         if content:
@@ -660,12 +678,20 @@ class Intellect4Renderer:
 
     @staticmethod
     def _argument_value(text: str, schema: Any) -> Any:
-        if schema is None or _is_string_schema(schema):
+        if schema is None:
+            return text
+        allowed = _schema_types(schema)
+        if allowed == {"string"}:
             return text
         try:
-            return json.loads(text)
-        except json.JSONDecodeError:
+            decoded = json.loads(text)
+        except (ValueError, RecursionError):
             return text
+        if allowed is None or "string" not in allowed:
+            return decoded
+        # Strings render raw, so text that spells a type the schema does not
+        # admit is the string itself.
+        return decoded if _json_type(decoded) in allowed - {"string"} else text
 
     # Multi-turn
 

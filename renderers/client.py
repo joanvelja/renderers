@@ -15,10 +15,11 @@ import math
 from collections.abc import Mapping
 from itertools import pairwise
 from typing import Any, cast
+from weakref import WeakKeyDictionary
 
 import httpx
 import numpy as np
-from openai import AsyncOpenAI
+from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 
 from renderers.base import (
     Message,
@@ -66,10 +67,13 @@ class MalformedGenerateResponseError(ValueError):
 
 # Per-process cache of resolved engine context-length caps, keyed by
 # ``(base_url, model)``. ``None`` is the "we asked the engine and it didn't
-# tell us" sentinel — distinct from "key missing" (haven't asked yet). The
-# lock serializes the first lookup per key; cache hits avoid the lock.
+# tell us" sentinel — distinct from "key missing" (haven't asked yet).
 _max_prompt_len_cache: dict[tuple[str, str], int | None] = {}
-_max_prompt_len_lock = asyncio.Lock()
+# Lookups that are still running. Concurrent callers share one, also when it
+# fails. A task only works in one event loop, so each loop has its own.
+_max_prompt_len_lookups: WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[str, str], asyncio.Task[int | None]]
+] = WeakKeyDictionary()
 
 
 async def _resolve_max_prompt_len(client: AsyncOpenAI, model: str) -> int | None:
@@ -83,34 +87,48 @@ async def _resolve_max_prompt_len(client: AsyncOpenAI, model: str) -> int | None
     4xx, which the verifiers ``@handle_openai_overlong_prompt`` decorator
     already supplies for the prime-rl path.
 
-    Any exception during lookup (network error, non-JSON body, attribute
-    miss on a mock client in tests) is treated as "unknown cap": cached
-    ``None`` so we don't retry on every call.
+    Any exception during lookup is treated as "unknown cap". It is cached, so
+    we don't retry on every call, unless the failure is temporary (timeout,
+    connection error, 408, 409, 429 or 5xx): then the next call asks again.
     """
     key = (str(getattr(client, "base_url", "")), model)
     if key in _max_prompt_len_cache:
         return _max_prompt_len_cache[key]
-    async with _max_prompt_len_lock:
-        if key in _max_prompt_len_cache:
-            return _max_prompt_len_cache[key]
-        try:
-            payload = await client.get("/models", cast_to=cast(Any, dict[str, Any]))
-        except Exception as exc:  # noqa: BLE001
-            _request_logger.debug("max_prompt_len lookup failed: %s", exc)
-            _max_prompt_len_cache[key] = None
-            return None
-        value: int | None = None
+    loop = asyncio.get_running_loop()
+    lookups = _max_prompt_len_lookups.setdefault(loop, {})
+    lookup = lookups.get(key)
+    if lookup is None:
+        lookup = lookups[key] = loop.create_task(_look_up_max_prompt_len(client, key))
+        lookup.add_done_callback(lambda _: lookups.pop(key))
+    # A caller that is cancelled must not cancel the lookup for the others.
+    return await asyncio.shield(lookup)
+
+
+async def _look_up_max_prompt_len(
+    client: AsyncOpenAI, key: tuple[str, str]
+) -> int | None:
+    value: int | None = None
+    try:
+        payload = await client.get("/models", cast_to=cast(Any, dict[str, Any]))
         for card in payload.get("data") or []:
-            if not isinstance(card, Mapping):
-                continue
-            if card.get("id") != model:
-                continue
-            raw = card.get("max_model_len")
-            if isinstance(raw, int) and raw > 0:
-                value = raw
-            break
-        _max_prompt_len_cache[key] = value
-        return value
+            if isinstance(card, Mapping) and card.get("id") == key[1]:
+                raw = card.get("max_model_len")
+                if isinstance(raw, int) and raw > 0:
+                    value = raw
+                break
+    except Exception as exc:  # noqa: BLE001
+        _request_logger.debug("max_prompt_len lookup failed: %s", exc)
+        if _is_temporary(exc):
+            return None
+    _max_prompt_len_cache[key] = value
+    return value
+
+
+def _is_temporary(exc: Exception) -> bool:
+    """Whether the OpenAI client itself would retry after this error."""
+    if isinstance(exc, APIStatusError):
+        return exc.status_code in (408, 409, 429) or exc.status_code >= 500
+    return isinstance(exc, APIConnectionError)
 
 
 def _strip_base64_fields(raw: bytes, prefix: bytes) -> tuple[bytes, list[memoryview]]:
@@ -769,11 +787,6 @@ async def generate(
     pass. ``None`` when the caller passed pre-built ``prompt_ids``
     without attribution.
     """
-    if tools and not getattr(renderer, "supports_tools", True):
-        raise ValueError(
-            f"{type(renderer).__name__} does not support tools. "
-            "Choose a model-specific renderer instead of the default fallback."
-        )
     if not process_multimodal and not getattr(
         renderer, "supports_process_multimodal", False
     ):
@@ -970,8 +983,10 @@ async def generate(
 _MEDIA_URL_TYPES = {
     "image": "image_url",
     "image_url": "image_url",
+    "input_image": "image_url",
     "audio": "audio_url",
     "audio_url": "audio_url",
+    "input_audio": "audio_url",
     "video": "video_url",
     "video_url": "video_url",
 }
@@ -983,6 +998,14 @@ def _token_usage(prompt_ids: list[int], completion_ids: list[int]) -> dict[str, 
         "completion_tokens": len(completion_ids),
         "total_tokens": len(prompt_ids) + len(completion_ids),
     }
+
+
+def _media_url(source: Any) -> Any:
+    if not isinstance(source, Mapping):
+        return source
+    if isinstance(source.get("data"), str):  # OpenAI's ``input_audio``
+        return f"data:audio/{source.get('format', 'wav')};base64,{source['data']}"
+    return source.get("url")
 
 
 def _content_parts(
@@ -1012,7 +1035,7 @@ def _content_parts(
             source = part.get(part_type)
             if source is None:
                 source = part.get(_MEDIA_URL_TYPES[part_type]) or part.get("url")
-            url = source.get("url") if isinstance(source, Mapping) else source
+            url = _media_url(source)
             if not isinstance(url, str) or not url:
                 raise ValueError(f"{part_type} content part is missing a URL")
             parts.append({"type": _MEDIA_URL_TYPES[part_type], "url": url})

@@ -20,7 +20,6 @@ their revision has no such prefill.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -31,19 +30,18 @@ from renderers.base import (
     MultiModalData,
     ParsedResponse,
     ParsedToolCall,
-    PlaceholderRange,
     RenderedTokens,
+    Tokenizer,
     ToolCallParseStatus,
     ToolSpec,
-    Tokenizer,
-    _content_mask_or_empty,
     _require_transformers,
-    attribute_text_segments,
-    extract_message_tool_names,
+    load_json,
+    message_reasoning,
     reject_assistant_in_extension,
     resolve_thinking_retention,
     should_rerender_for_thinking_retention,
     trim_to_turn_close,
+    unmark_prefill,
 )
 
 from renderers.configs import Gemma4RendererConfig
@@ -52,7 +50,9 @@ from renderers.qwen3_vl import (
     _is_image_part,
     _is_video_part,
     _load_pil_image,
+    _store_image,
 )
+from renderers.stream import BufferedTokenStream, TokenRenderer
 
 _ESCAPE = '<|"|>'
 _EMPTY_THOUGHT_PREFILL_MODELS = {
@@ -60,79 +60,6 @@ _EMPTY_THOUGHT_PREFILL_MODELS = {
     "google/gemma-4-26B-A4B-it",
     "google/gemma-4-31B-it",
 }
-
-
-class _Emitter:
-    """BPE-safe token emitter with per-token attribution side channels."""
-
-    def __init__(self, encode_fn, tokenizer=None, msg_idx: int = -1):
-        self._encode = encode_fn
-        self._tokenizer = tokenizer
-        self.token_ids: list[int] = []
-        self.message_indices: list[int] = []
-        self.sampled: list[bool] = []
-        self.is_content: list[bool] = []
-        self._segments: list[tuple[str, bool]] = []
-        self._buf_idx = msg_idx
-        self._buf_sampled = False
-        self.msg_idx = msg_idx
-
-    def set_msg_idx(self, msg_idx: int) -> None:
-        if self._segments:
-            self._flush()
-        self.msg_idx = msg_idx
-        self._buf_idx = msg_idx
-
-    def text(self, text: str, *, is_sampled: bool, is_content: bool) -> None:
-        if not text:
-            return
-        if self._segments and (
-            self._buf_idx != self.msg_idx or self._buf_sampled != is_sampled
-        ):
-            self._flush()
-        if not self._segments:
-            self._buf_idx = self.msg_idx
-            self._buf_sampled = is_sampled
-        self._segments.append((text, is_content))
-
-    def special(self, token_id: int, *, is_sampled: bool, is_content: bool) -> None:
-        if self._segments:
-            self._flush()
-        self.token_ids.append(token_id)
-        self.message_indices.append(self.msg_idx)
-        self.sampled.append(is_sampled)
-        self.is_content.append(is_content)
-
-    def cursor(self) -> int:
-        if self._segments:
-            self._flush()
-        return len(self.token_ids)
-
-    def finalize(self) -> None:
-        if self._segments:
-            self._flush()
-
-    def _flush(self) -> None:
-        segments = self._segments
-        self._segments = []
-        if not segments:
-            return
-        first_content = segments[0][1]
-        if all(is_content == first_content for _, is_content in segments):
-            ids = self._encode("".join(text for text, _ in segments))
-            self.token_ids.extend(ids)
-            self.message_indices.extend([self._buf_idx] * len(ids))
-            self.sampled.extend([self._buf_sampled] * len(ids))
-            self.is_content.extend([first_content] * len(ids))
-            return
-        assert self._tokenizer is not None, (
-            "Gemma4 _Emitter needs a tokenizer for mixed body/scaffold text."
-        )
-        for token_id, is_content in attribute_text_segments(self._tokenizer, segments):
-            self.token_ids.append(token_id)
-            self.message_indices.append(self._buf_idx)
-            self.sampled.append(self._buf_sampled)
-            self.is_content.append(is_content)
 
 
 def _dictsort(value: Mapping[str, Any]):
@@ -252,39 +179,39 @@ def _unwrap_tool(tool: ToolSpec) -> Mapping[str, Any]:
     return tool
 
 
+def _format_block(fields: list[str], block_type: str) -> str:
+    """The template closes a block together with its type, so one without a type stays open."""
+    out = "{" + "".join(f"{field}," for field in fields)
+    return out + f"type:{_ESCAPE}{block_type}{_ESCAPE}}}" if block_type else out
+
+
 def _format_function_declaration(tool: ToolSpec) -> str:
     function = _unwrap_tool(tool)
     name = function.get("name") or ""
-    description = function.get("description") or ""
+    description = function.get("description", "")
     out = f"declaration:{name}{{description:{_ESCAPE}{description}{_ESCAPE}"
     params = function.get("parameters")
     if isinstance(params, Mapping) and params:
-        param_fields: list[str] = []
+        fields: list[str] = []
+        required = params.get("required") or []
         properties = params.get("properties")
         if isinstance(properties, Mapping) and properties:
-            param_fields.append(
-                "properties:{"
-                + _format_parameters(properties, params.get("required") or [])
-                + "}"
-            )
-        required = params.get("required")
+            fields.append(f"properties:{{{_format_parameters(properties, required)}}}")
         if required:
-            vals = ",".join(f"{_ESCAPE}{item}{_ESCAPE}" for item in required)
-            param_fields.append(f"required:[{vals}]")
-        if params.get("type"):
-            param_fields.append(f"type:{_ESCAPE}{str(params['type']).upper()}{_ESCAPE}")
-        out += ",parameters:{" + ",".join(param_fields) + "}"
+            names = ",".join(f"{_ESCAPE}{item}{_ESCAPE}" for item in required)
+            fields.append(f"required:[{names}]")
+        params_type = str(params.get("type") or "").upper()
+        out += ",parameters:" + _format_block(fields, params_type)
     if "response" in function:
-        response = function.get("response")
+        response = function["response"]
         response = response if isinstance(response, Mapping) else {}
-        response_fields: list[str] = []
+        fields = []
         if response.get("description"):
-            response_fields.append(
-                f"description:{_ESCAPE}{response['description']}{_ESCAPE}"
-            )
-        if str(response.get("type") or "").upper() == "OBJECT":
-            response_fields.append(f"type:{_ESCAPE}OBJECT{_ESCAPE}")
-        out += ",response:{" + ",".join(response_fields) + "}"
+            fields.append(f"description:{_ESCAPE}{response['description']}{_ESCAPE}")
+        response_type = str(response.get("type") or "").upper()
+        out += ",response:" + _format_block(
+            fields, response_type if response_type == "OBJECT" else ""
+        )
     return out + "}"
 
 
@@ -305,8 +232,8 @@ def _coerce_tool_arguments(arguments: Any) -> Mapping[str, Any]:
         return arguments
     if isinstance(arguments, str):
         try:
-            parsed = json.loads(arguments)
-        except json.JSONDecodeError as exc:
+            parsed = load_json(arguments)
+        except ValueError as exc:
             raise TypeError(
                 "Gemma 4 tool_calls[].function.arguments must be a JSON object."
             ) from exc
@@ -422,14 +349,14 @@ class _ArgumentParser:
         if raw == "null":
             return None
         try:
-            return json.loads(raw)
-        except json.JSONDecodeError:
+            return load_json(raw)
+        except ValueError:
             if raw:
                 return raw
             raise ValueError("missing literal") from None
 
 
-class Gemma4Renderer:
+class Gemma4Renderer(TokenRenderer):
     """Deterministic renderer for the canonical Gemma 4 instruction models."""
 
     @property
@@ -439,6 +366,7 @@ class Gemma4Renderer:
         return False
 
     _config_cls = Gemma4RendererConfig
+    supports_process_multimodal = True
 
     def __init__(
         self,
@@ -500,11 +428,6 @@ class Gemma4Renderer:
         )
         return token_id
 
-    def _encode(self, text: str) -> list[int]:
-        if not text:
-            return []
-        return self._tokenizer.encode(text, add_special_tokens=False)
-
     @property
     def mm_token_type_id_map(self) -> dict[int, int]:
         return {self._image: 1}
@@ -544,9 +467,9 @@ class Gemma4Renderer:
                 "Gemma4ImageProcessor did not return num_soft_tokens_per_image."
             )
         count = int(counts[0])
-        if len(self._image_cache) >= self.config.image_cache_max:
-            self._image_cache.pop(next(iter(self._image_cache)))
-        self._image_cache[image_hash] = (output, count)
+        _store_image(
+            self._image_cache, image_hash, (output, count), self.config.image_cache_max
+        )
         return output, count, image_hash
 
     @classmethod
@@ -555,47 +478,37 @@ class Gemma4Renderer:
 
     def _emit_image(
         self,
-        em: _Emitter,
+        em: BufferedTokenStream,
         part: dict[str, Any],
-        mm_hashes: dict[str, list[str]],
-        mm_placeholders: dict[str, list[PlaceholderRange]],
-        mm_items: dict[str, list[dict[str, Any]]],
         *,
         assistant_body: bool,
     ) -> None:
+        if em.raw_media:
+            # The engine puts the begin and end tokens around the image too.
+            em.special(self._image, is_sampled=assistant_body, is_content=True)
+            em.add_placeholder("image", part)
+            return
         output, count, image_hash = self._process_image(part)
         em.special(
             self._boi,
             is_sampled=assistant_body,
             is_content=assistant_body,
         )
-        offset = em.cursor()
         for _ in range(count):
             em.special(self._image, is_sampled=assistant_body, is_content=True)
+        item = {k: output[k] for k in ("pixel_values", "image_position_ids")}
+        em.add_media("image", image_hash, item, tokens=count)
         em.special(
             self._eoi,
             is_sampled=assistant_body,
             is_content=assistant_body,
         )
-        mm_hashes.setdefault("image", []).append(image_hash)
-        mm_placeholders.setdefault("image", []).append(
-            PlaceholderRange(offset=offset, length=count)
-        )
-        mm_items.setdefault("image", []).append(
-            {
-                "pixel_values": output["pixel_values"],
-                "image_position_ids": output["image_position_ids"],
-            }
-        )
 
     def _emit_content(
         self,
-        em: _Emitter,
+        em: BufferedTokenStream,
         content: Any,
         role: str,
-        mm_hashes: dict[str, list[str]],
-        mm_placeholders: dict[str, list[PlaceholderRange]],
-        mm_items: dict[str, list[dict[str, Any]]],
     ) -> bool:
         is_assistant = role == "assistant"
         if isinstance(content, str):
@@ -622,9 +535,6 @@ class Gemma4Renderer:
                 self._emit_image(
                     em,
                     part,
-                    mm_hashes,
-                    mm_placeholders,
-                    mm_items,
                     assistant_body=is_assistant,
                 )
                 has_content = True
@@ -645,13 +555,10 @@ class Gemma4Renderer:
 
     def _emit_tool_response_body(
         self,
-        em: _Emitter,
+        em: BufferedTokenStream,
         name: str,
         response: Any,
         source_idx: int,
-        mm_hashes: dict[str, list[str]],
-        mm_placeholders: dict[str, list[PlaceholderRange]],
-        mm_items: dict[str, list[dict[str, Any]]],
         *,
         emit_start: bool,
         assistant_body: bool = False,
@@ -722,9 +629,6 @@ class Gemma4Renderer:
             self._emit_image(
                 em,
                 part,
-                mm_hashes,
-                mm_placeholders,
-                mm_items,
                 assistant_body=assistant_body,
             )
 
@@ -734,17 +638,16 @@ class Gemma4Renderer:
         *,
         tools: list[ToolSpec] | None = None,
         add_generation_prompt: bool = False,
+        process_multimodal: bool = True,
     ) -> RenderedTokens:
         if not messages:
             raise ValueError("No messages provided.")
 
-        em = _Emitter(self._encode, tokenizer=self._tokenizer)
-        mm_hashes: dict[str, list[str]] = {}
-        mm_placeholders: dict[str, list[PlaceholderRange]] = {}
-        mm_items: dict[str, list[dict[str, Any]]] = {}
+        em = BufferedTokenStream(self._tokenizer)
+        em.raw_media = not process_multimodal
 
         em.set_msg_idx(-1)
-        em.special(self._bos, is_sampled=False, is_content=False)
+        em.special(self._bos)
 
         first_role = messages[0].get("role")
         first_is_system = first_role in ("system", "developer")
@@ -754,11 +657,11 @@ class Gemma4Renderer:
         if self.config.enable_thinking or tools or first_is_system:
             system_idx = 0 if first_is_system else -1
             em.set_msg_idx(system_idx)
-            em.special(self._turn_start, is_sampled=False, is_content=False)
-            em.text("system\n", is_sampled=False, is_content=False)
+            em.special(self._turn_start)
+            em.text("system\n")
             if self.config.enable_thinking:
-                em.special(self._think, is_sampled=False, is_content=False)
-                em.text("\n", is_sampled=False, is_content=False)
+                em.special(self._think)
+                em.text("\n")
                 previous_message_type = "think"
             if first_is_system:
                 content = messages[0].get("content")
@@ -788,16 +691,12 @@ class Gemma4Renderer:
                 for tool in tools:
                     if tool.get("type") not in (None, "function"):
                         continue
-                    em.special(self._tool_start, is_sampled=False, is_content=False)
-                    em.text(
-                        _format_function_declaration(tool),
-                        is_sampled=False,
-                        is_content=False,
-                    )
-                    em.special(self._tool_end, is_sampled=False, is_content=False)
+                    em.special(self._tool_start)
+                    em.text(_format_function_declaration(tool))
+                    em.special(self._tool_end)
                 previous_message_type = "tool"
-            em.special(self._turn_end, is_sampled=False, is_content=False)
-            em.text("\n", is_sampled=False, is_content=False)
+            em.special(self._turn_end)
+            em.text("\n")
 
         loop_indices = list(range(loop_start, len(messages)))
         last_user_pos = -1
@@ -819,18 +718,20 @@ class Gemma4Renderer:
                     )
                 continue
 
+            after_tool_response = previous_message_type == "tool_response"
             previous_message_type = None
             wire_role = "model" if role == "assistant" else role
             continues_same_model_turn = (
                 wire_role == "model" and previous_non_tool_role == "assistant"
             )
             em.set_msg_idx(msg_idx)
+            start = em.cursor()
             if not continues_same_model_turn:
-                em.special(self._turn_start, is_sampled=False, is_content=False)
-                em.text(f"{wire_role}\n", is_sampled=False, is_content=False)
+                em.special(self._turn_start)
+                em.text(f"{wire_role}\n")
 
             is_assistant = role == "assistant"
-            thinking = msg.get("reasoning") or msg.get("reasoning_content")
+            thinking = msg.get("reasoning") or message_reasoning(msg)
             thinking_gate = pos > last_user_pos or (
                 self.config.preserve_thinking and bool(msg.get("tool_calls"))
             )
@@ -845,21 +746,9 @@ class Gemma4Renderer:
                 # The 26B/31B generation prompt already contains this empty
                 # thought channel. It is part of the byte prefix under which
                 # the completion was sampled, so preserve it in later renders.
-                em.special(
-                    self._channel_start,
-                    is_sampled=is_assistant,
-                    is_content=is_assistant,
-                )
-                em.text(
-                    "thought\n",
-                    is_sampled=is_assistant,
-                    is_content=is_assistant,
-                )
-                em.special(
-                    self._channel_end,
-                    is_sampled=is_assistant,
-                    is_content=is_assistant,
-                )
+                em.special(self._channel_start)
+                em.text("thought\n")
+                em.special(self._channel_end)
             elif thinking and thinking_gate:
                 em.special(
                     self._channel_start,
@@ -878,6 +767,7 @@ class Gemma4Renderer:
                 )
 
             tool_calls = msg.get("tool_calls") or []
+            legacy_responses = msg.get("tool_responses") or []
             # A sampled Gemma 4 turn halts at ``<|tool_response>`` right after
             # its calls, so visible content on a tool-calling message can only
             # precede them. Google's template appends it after the folded
@@ -889,19 +779,11 @@ class Gemma4Renderer:
             # empty-content tool call. Legacy ``tool_responses`` messages keep
             # the template's placement, where ``content`` is the post-response
             # answer.
-            legacy_responses = msg.get("tool_responses") or []
+            content_first = bool(tool_calls) and not legacy_responses
             has_content = False
+            if content_first:
+                self._emit_content(em, msg.get("content"), role)
             if tool_calls:
-                if not legacy_responses:
-                    em.set_msg_idx(msg_idx)
-                    self._emit_content(
-                        em,
-                        msg.get("content"),
-                        role,
-                        mm_hashes,
-                        mm_placeholders,
-                        mm_items,
-                    )
                 for tool_call in tool_calls:
                     function = tool_call.get("function") or tool_call
                     name = function.get("name") or ""
@@ -934,9 +816,6 @@ class Gemma4Renderer:
                         str(response.get("name") or "unknown"),
                         response.get("response"),
                         msg_idx,
-                        mm_hashes,
-                        mm_placeholders,
-                        mm_items,
                         emit_start=True,
                         assistant_body=is_assistant,
                     )
@@ -966,9 +845,6 @@ class Gemma4Renderer:
                         name,
                         response_msg.get("content"),
                         scan,
-                        mm_hashes,
-                        mm_placeholders,
-                        mm_items,
                         emit_start=not first_response,
                     )
                     first_response = False
@@ -977,15 +853,8 @@ class Gemma4Renderer:
                     scan += 1
 
             em.set_msg_idx(msg_idx)
-            if not tool_calls or legacy_responses:
-                has_content = self._emit_content(
-                    em,
-                    msg.get("content"),
-                    role,
-                    mm_hashes,
-                    mm_placeholders,
-                    mm_items,
-                )
+            if not content_first:
+                has_content = self._emit_content(em, msg.get("content"), role)
 
             next_non_tool_role = None
             for next_idx in loop_indices[pos + 1 :]:
@@ -1017,67 +886,39 @@ class Gemma4Renderer:
                     is_sampled=is_assistant,
                     is_content=is_assistant,
                 )
-                em.text("\n", is_sampled=False, is_content=False)
+                em.text("\n")
 
             previous_non_tool_role = role
+            if is_assistant:
+                em.cursor()
+                unmark_prefill(
+                    self._tokenizer,
+                    self._generation_prompt_ids(after_tool=after_tool_response),
+                    em.token_ids,
+                    start,
+                    em.sampled_mask,
+                    em.is_content,
+                )
 
         if add_generation_prompt:
             em.set_msg_idx(-1)
-            if previous_message_type not in ("tool_response", "tool_call"):
-                em.special(self._turn_start, is_sampled=False, is_content=False)
-                em.text("model\n", is_sampled=False, is_content=False)
-                if not self.config.enable_thinking and self._prefill_empty_thought:
-                    em.special(
-                        self._channel_start,
-                        is_sampled=False,
-                        is_content=False,
-                    )
-                    em.text("thought\n", is_sampled=False, is_content=False)
-                    em.special(
-                        self._channel_end,
-                        is_sampled=False,
-                        is_content=False,
-                    )
-            elif (
-                previous_message_type == "tool_response" and self.config.enable_thinking
-            ):
-                em.special(
-                    self._channel_start,
-                    is_sampled=False,
-                    is_content=False,
-                )
-                em.text("thought\n", is_sampled=False, is_content=False)
+            if previous_message_type != "tool_call":
+                after_tool = previous_message_type == "tool_response"
+                for token_id in self._generation_prompt_ids(after_tool=after_tool):
+                    em.special(token_id)
 
         em.finalize()
-        multi_modal_data = None
-        if mm_hashes or mm_placeholders or mm_items:
-            multi_modal_data = MultiModalData(
-                mm_hashes=mm_hashes,
-                mm_placeholders=mm_placeholders,
-                mm_items=mm_items,
-            )
-        return RenderedTokens(
-            token_ids=em.token_ids,
-            message_indices=em.message_indices,
-            sampled_mask=em.sampled,
-            is_content=_content_mask_or_empty(self._tokenizer, em.is_content),
-            message_roles=[m.get("role") or "" for m in messages],
-            message_tool_names=extract_message_tool_names(messages),
-            multi_modal_data=multi_modal_data,
-        )
+        return em.rendered(messages)
 
-    def render_ids(
-        self,
-        messages: list[Message],
-        *,
-        tools: list[ToolSpec] | None = None,
-        add_generation_prompt: bool = False,
-    ) -> list[int]:
-        return self.render(
-            messages,
-            tools=tools,
-            add_generation_prompt=add_generation_prompt,
-        ).token_ids
+    def _generation_prompt_ids(self, *, after_tool: bool) -> list[int]:
+        """The prompt for a new turn, or for the turn a tool response continues."""
+        thought = [self._channel_start, *self._encode("thought\n")]
+        if after_tool:
+            return thought if self.config.enable_thinking else []
+        prompt = [self._turn_start, *self._model_prefix]
+        if not self.config.enable_thinking and self._prefill_empty_thought:
+            prompt += [*thought, self._channel_end]
+        return prompt
 
     def _decode(self, token_ids: list[int]) -> str:
         if not token_ids:
@@ -1100,7 +941,7 @@ class Gemma4Renderer:
         name = head.strip()
         try:
             arguments = _ArgumentParser("{" + argument_body).parse()
-        except ValueError:
+        except (ValueError, RecursionError):
             return ParsedToolCall(
                 raw=raw,
                 name=name or None,
@@ -1270,42 +1111,6 @@ class Gemma4Renderer:
     def get_stop_token_ids(self) -> list[int]:
         return [self._turn_end, self._tool_response_start, self._eos]
 
-    @staticmethod
-    def _merge_multi_modal_data(
-        previous: MultiModalData | None,
-        hashes: dict[str, list[str]],
-        placeholders: dict[str, list[PlaceholderRange]],
-        items: dict[str, list[dict[str, Any]]],
-    ) -> MultiModalData | None:
-        merged_hashes = (
-            {key: list(value) for key, value in previous.mm_hashes.items()}
-            if previous
-            else {}
-        )
-        merged_placeholders = (
-            {key: list(value) for key, value in previous.mm_placeholders.items()}
-            if previous
-            else {}
-        )
-        merged_items = (
-            {key: list(value) for key, value in previous.mm_items.items()}
-            if previous
-            else {}
-        )
-        for key, value in hashes.items():
-            merged_hashes.setdefault(key, []).extend(value)
-        for key, value in placeholders.items():
-            merged_placeholders.setdefault(key, []).extend(value)
-        for key, value in items.items():
-            merged_items.setdefault(key, []).extend(value)
-        if not (merged_hashes or merged_placeholders or merged_items):
-            return None
-        return MultiModalData(
-            mm_hashes=merged_hashes,
-            mm_placeholders=merged_placeholders,
-            mm_items=merged_items,
-        )
-
     def bridge_to_next_turn(
         self,
         previous_prompt_ids: list[int],
@@ -1314,6 +1119,7 @@ class Gemma4Renderer:
         *,
         tools: list[ToolSpec] | None = None,
         previous_multi_modal_data: MultiModalData | None = None,
+        process_multimodal: bool = True,
     ) -> RenderedTokens | None:
         if (
             not previous_prompt_ids
@@ -1356,14 +1162,12 @@ class Gemma4Renderer:
         if previous_ids is None or previous_ids[-1] == self._eos:
             return None
 
-        em = _Emitter(self._encode, tokenizer=self._tokenizer)
-        em.token_ids = list(previous_ids)
-        em.message_indices = [-1] * len(previous_ids)
-        em.sampled = [False] * len(previous_ids)
-        em.is_content = [False] * len(previous_ids)
-        hashes: dict[str, list[str]] = {}
-        placeholders: dict[str, list[PlaceholderRange]] = {}
-        items: dict[str, list[dict[str, Any]]] = {}
+        em = BufferedTokenStream(
+            self._tokenizer,
+            previous_ids,
+            previous_multi_modal_data if process_multimodal else None,
+        )
+        em.raw_media = not process_multimodal
 
         if previous_ids[-1] == self._tool_response_start:
             if any(message.get("role") != "tool" for message in new_messages):
@@ -1391,67 +1195,34 @@ class Gemma4Renderer:
                     str(name),
                     message.get("content"),
                     i,
-                    hashes,
-                    placeholders,
-                    items,
                     emit_start=i > 0,
                 )
             em.set_msg_idx(-1)
-            if self.config.enable_thinking:
-                em.special(
-                    self._channel_start,
-                    is_sampled=False,
-                    is_content=False,
-                )
-                em.text("thought\n", is_sampled=False, is_content=False)
+            for token_id in self._generation_prompt_ids(after_tool=True):
+                em.special(token_id)
         else:
             em.set_msg_idx(-1)
-            em.text("\n", is_sampled=False, is_content=False)
+            em.text("\n")
             for i, message in enumerate(new_messages):
                 role = message.get("role") or ""
                 if role not in ("user", "system", "developer"):
                     return None
                 em.set_msg_idx(i)
-                em.special(self._turn_start, is_sampled=False, is_content=False)
-                em.text(f"{role}\n", is_sampled=False, is_content=False)
+                em.special(self._turn_start)
+                em.text(f"{role}\n")
                 self._emit_content(
                     em,
                     message.get("content"),
                     role,
-                    hashes,
-                    placeholders,
-                    items,
                 )
-                em.special(self._turn_end, is_sampled=False, is_content=False)
-                em.text("\n", is_sampled=False, is_content=False)
+                em.special(self._turn_end)
+                em.text("\n")
             em.set_msg_idx(-1)
-            em.special(self._turn_start, is_sampled=False, is_content=False)
-            em.text("model\n", is_sampled=False, is_content=False)
-            if not self.config.enable_thinking and self._prefill_empty_thought:
-                em.special(
-                    self._channel_start,
-                    is_sampled=False,
-                    is_content=False,
-                )
-                em.text("thought\n", is_sampled=False, is_content=False)
-                em.special(
-                    self._channel_end,
-                    is_sampled=False,
-                    is_content=False,
-                )
+            for token_id in self._generation_prompt_ids(after_tool=False):
+                em.special(token_id)
 
         em.finalize()
-        return RenderedTokens(
-            token_ids=em.token_ids,
-            message_indices=em.message_indices,
-            sampled_mask=em.sampled,
-            is_content=_content_mask_or_empty(self._tokenizer, em.is_content),
-            message_roles=[m.get("role") or "" for m in new_messages],
-            message_tool_names=extract_message_tool_names(new_messages),
-            multi_modal_data=self._merge_multi_modal_data(
-                previous_multi_modal_data, hashes, placeholders, items
-            ),
-        )
+        return em.rendered(new_messages)
 
 
 __all__ = ["Gemma4Renderer"]

@@ -15,10 +15,7 @@ By design ``is_content`` is a superset of ``sampled_mask``:
   ``False`` over those — ``is_content`` differentiates body from wrap.
 
 These tests parametrise across every renderer in
-``conftest.RENDERER_MODELS`` and verify the contract for hand-coded
-renderers. ``DefaultRenderer`` leaves ``is_content`` empty by design
-(the Jinja template is opaque, so the renderer cannot know the
-wrap/body split) and is exempt from the populated-length check.
+``conftest.RENDERER_MODELS``.
 
 The body-bytes decode invariant uses ``in`` (substring) rather than
 strict equality because some renderers normalise whitespace, strip
@@ -28,6 +25,8 @@ the decoded body run.
 """
 
 from __future__ import annotations
+
+import pytest
 
 
 def _is_populated(rendered) -> bool:
@@ -388,3 +387,19 @@ def test_build_training_sample_content_sft_roles_picks_up_tool_body(
     assert trainable_per_role.get("user", 0) == 0, (
         f"{model_name}: user tokens leaked into training mask: {trainable_per_role}"
     )
+
+
+def test_empty_body_has_no_content(model_name, renderer):
+    """The scaffold around an empty message is not content, also where the
+    tokenizer merges its two halves into one token."""
+    if "gemma" in model_name or "Llama" in model_name:
+        pytest.skip("writes an empty result as a quoted empty string")
+    call = {"type": "function", "function": {"name": "f", "arguments": {}}}
+    messages = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "f:0", **call}]},
+        {"role": "tool", "tool_call_id": "f:0", "name": "f", "content": ""},
+    ]
+    rendered = renderer.render(messages)
+    owned = zip(rendered.message_indices, rendered.is_content)
+    assert not any(is_content for owner, is_content in owned if owner == 2)

@@ -71,11 +71,7 @@ def _tokenizer(model: str):
 @lru_cache(maxsize=1)
 def _renderer(model: str, renderer_name: str, items: tuple[tuple[str, Any], ...]):
     tokenizer = _tokenizer(model)
-    resolved = (
-        MODEL_RENDERER_MAP.get(model, "default")
-        if renderer_name == "auto"
-        else renderer_name
-    )
+    resolved = MODEL_RENDERER_MAP[model] if renderer_name == "auto" else renderer_name
     config = cast(RendererConfig, _config_class_for(resolved)())
     kwargs = dict(items)
     return create_renderer(tokenizer, config, chat_template_kwargs=kwargs or None)
@@ -161,6 +157,8 @@ def test_oracle_routes_resolve_to_registered_adapters():
         ("deepseek-ai/DeepSeek-V4-Flash-0731", "deepseek-v4"),
         ("openai/gpt-oss-20b", "harmony"),
         ("openai/gpt-oss-120b", "harmony"),
+        ("thinkingmachines/Inkling", "tml-renderers"),
+        ("thinkingmachines/Inkling-2-Mini", "tml-renderers"),
         ("unmapped/example", DEFAULT_REFERENCE_ORACLE),
     ),
 )

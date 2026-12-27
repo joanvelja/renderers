@@ -13,10 +13,6 @@ explicit value is a bridge-policy override.
 resolves it via ``MODEL_RENDERER_MAP`` and constructs the matching
 typed config with the auto config's ``thinking_retention`` field carried
 over when one was explicitly supplied.
-
-``DefaultRendererConfig`` uses ``extra="allow"`` to accept arbitrary
-Jinja kwargs as ``model_extra`` — ``DefaultRenderer`` doesn't know which
-keys its tokenizer's template will honour, so it can't enumerate them.
 """
 
 from __future__ import annotations
@@ -92,7 +88,6 @@ class BaseRendererConfig(BaseConfig):
     # as a chat-template kwarg or as renderer-internal configuration.
     _template_fields: ClassVar[frozenset[str]] = frozenset()
     _internal_fields: ClassVar[frozenset[str]] = frozenset()
-    _allow_opaque_template_kwargs: ClassVar[bool] = False
 
     @classmethod
     def __pydantic_init_subclass__(cls, **kwargs) -> None:
@@ -131,54 +126,6 @@ class AutoRendererConfig(BaseRendererConfig):
     _template_fields = frozenset()
 
 
-class DefaultRendererConfig(BaseRendererConfig):
-    """Config for ``DefaultRenderer`` — the fallback wrapping
-    ``tokenizer.apply_chat_template``. Accepts arbitrary extra fields
-    via ``extra="allow"`` because the underlying Jinja template's kwargs
-    are unknown to us. ``DefaultRenderer`` forwards ``model_extra`` to
-    ``apply_chat_template`` verbatim.
-    """
-
-    model_config = ConfigDict(frozen=True, extra="allow")
-
-    name: Literal["default"] = "default"
-
-    tool_parser: str | None = None
-    """Name of a tool parser registered in ``renderers.parsers`` (e.g.
-    ``"qwen3"``, ``"glm"``). Consumed only by ``DefaultRenderer``."""
-
-    reasoning_parser: str | None = None
-    """Name of a reasoning parser registered in ``renderers.parsers``
-    (e.g. ``"think"``). Consumed only by ``DefaultRenderer``."""
-
-    # tool_parser / reasoning_parser are renderer-internal — they configure
-    # DefaultRenderer's parsing pipeline, not the underlying Jinja
-    # template. Jinja kwargs live in ``model_extra`` (extra="allow").
-    _internal_fields = frozenset({"tool_parser", "reasoning_parser"})
-    _template_fields = frozenset()
-    _allow_opaque_template_kwargs = True
-
-    @model_validator(mode="after")
-    def _reject_legacy_preserve_flags(self) -> Self:
-        # ``extra="allow"`` would otherwise swallow the removed ``preserve_*``
-        # bools into ``model_extra`` and forward them to apply_chat_template,
-        # silently dropping the user's intent (DefaultRenderer can't
-        # selectively re-emit reasoning_content). Reject them like every other
-        # config's ``extra="forbid"`` does, pointing at the replacement.
-        legacy = {
-            "preserve_all_thinking",
-            "preserve_thinking_between_tool_calls",
-        } & set(self.model_extra or {})
-        if legacy:
-            raise ValueError(
-                f"{sorted(legacy)} were replaced by thinking_retention. "
-                "DefaultRenderer falls back to apply_chat_template and can't "
-                "selectively re-emit reasoning_content — use thinking_retention "
-                "on a model-specific renderer."
-            )
-        return self
-
-
 class Qwen3RendererConfig(BaseRendererConfig):
     """Qwen3 (text-only) renderer config."""
 
@@ -197,10 +144,31 @@ class Qwen3RendererConfig(BaseRendererConfig):
     the sampled stream (see ``renderers/qwen3.py`` module docstring)."""
 
 
+class Qwen3Instruct2507RendererConfig(BaseRendererConfig):
+    """Qwen3 Instruct-2507 and Qwen3-Next Instruct. The template has no kwargs
+    and no reasoning."""
+
+    name: Literal["qwen3-instruct-2507"] = "qwen3-instruct-2507"
+
+
+class Qwen3Thinking2507RendererConfig(BaseRendererConfig):
+    """Qwen3 Thinking-2507 and Qwen3-Next Thinking. The template has no kwargs;
+    the model always thinks."""
+
+    name: Literal["qwen3-thinking-2507"] = "qwen3-thinking-2507"
+
+
 class PrimeQwen3RendererConfig(BaseRendererConfig):
     """PrimeIntellect Qwen3 renderer config."""
 
     name: Literal["prime-qwen3"] = "prime-qwen3"
+    _template_fields = frozenset()
+
+
+class Intellect3RendererConfig(BaseRendererConfig):
+    """INTELLECT-3 / 3.1 renderer config."""
+
+    name: Literal["intellect-3"] = "intellect-3"
     _template_fields = frozenset()
 
 
@@ -626,6 +594,8 @@ INKLING_EFFORT_MAP: dict[str, float] = {
     "max": 0.99,
 }
 
+INKLING2_EFFORT_MAP: dict[str, float] = {**INKLING_EFFORT_MAP, "xhigh": 0.99}
+
 
 class InklingRendererConfig(BaseRendererConfig):
     """Renderer config for Inkling and Inkling-Small.
@@ -680,30 +650,18 @@ class InklingRendererConfig(BaseRendererConfig):
 
 
 class Inkling2RendererConfig(BaseRendererConfig):
-    """Renderer config for Thinking Machines Inkling 2.
-
-    Text-only template-parity renderer: the token stream comes from the model's
-    own chat template, and the renderer adds the sampled-token mask SFT needs.
-    """
+    """Renderer config for Thinking Machines Inkling 2 (text only)."""
 
     name: Literal["inkling-2"] = "inkling-2"
+    _template_fields = frozenset({"reasoning_effort"})
 
     reasoning_effort: (
         Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
-        | float
-        | None
-    ) = None
-    """Chat-template reasoning effort. Passed to ``apply_chat_template``; the template maps the string keys to
-    0.0-0.99 and defaults to 0.9 (high) when unset."""
-
-    tool_parser: str | None = "inkling2"
-    """Name of a tool parser registered in ``renderers.parsers`` (parsing only)."""
-
-    reasoning_parser: str | None = None
-    """Name of a reasoning parser registered in ``renderers.parsers`` (parsing only)."""
-
-    _template_fields = frozenset({"reasoning_effort"})
-    _internal_fields = frozenset({"tool_parser", "reasoning_parser"})
+        | Annotated[float, Field(ge=0.0, le=0.99)]
+    ) = 0.9
+    """Mirrors the chat template's ``reasoning_effort`` kwarg: a label in
+    :data:`INKLING2_EFFORT_MAP` or a float in ``[0.0, 0.99]``. The default is
+    the template's own, equivalent to ``"high"``."""
 
 
 class GptOssRendererConfig(BaseRendererConfig):
@@ -953,14 +911,16 @@ class Llama3RendererConfig(BaseRendererConfig):
 
 
 class MiniMaxM2RendererConfig(BaseRendererConfig):
-    """MiniMax M2 / M2.5 renderer config."""
+    """MiniMax M2 / M2.1 / M2.5 renderer config."""
 
     name: Literal["minimax-m2"] = "minimax-m2"
     _template_fields = frozenset({"model_identity"})
 
-    model_identity: str = "You are a helpful assistant. Your name is MiniMax-M2.5 and is built by MiniMax."
-    """Fallback persona used when no system message is supplied. Mirrors
-    the chat template's ``model_identity`` Jinja variable."""
+    model_identity: str | None = None
+    """Persona used when there is no system message, as the chat template's
+    ``model_identity`` variable. By default it is the checkpoint's own: M2's and
+    M2.1's for a tokenizer loaded under their official name, otherwise M2.5's.
+    """
 
 
 class Nemotron3RendererConfig(BaseRendererConfig):
@@ -1003,7 +963,7 @@ class Nemotron3RendererConfig(BaseRendererConfig):
     message, nudging the model toward shorter reasoning. Mirrors the **Super**
     chat template's ``low_effort`` kwarg. A no-op on **Nano** (its template
     doesn't define it) — exactly as ``apply_chat_template`` ignores an undefined
-    template variable; the renderer distinguishes the two by model name (see
+    template variable; the renderer tells the two apart by their template (see
     ``renderers.nemotron3._is_super``)."""
 
 
@@ -1097,13 +1057,22 @@ class DeepSeekR1RendererConfig(BaseRendererConfig):
     knob (thinking is not optional). With ``thinking_retention=None`` the
     resolved bridge policy is ``"template"``; explicit ``"tool_cycle"`` /
     ``"all"`` are bridge-policy overrides. Applies to full
-    ``deepseek-ai/DeepSeek-R1`` / ``-R1-0528``
-    — NOT the R1-Distill-Qwen/Llama models, which use those base
-    tokenizers and route to the Qwen3 / Llama-3 renderers.
+    ``deepseek-ai/DeepSeek-R1``, not to the R1-Distill-Qwen/Llama models, which
+    use those base tokenizers.
     """
 
     name: Literal["deepseek-r1"] = "deepseek-r1"
     _template_fields = frozenset()
+
+
+class DeepSeekR10528RendererConfig(BaseRendererConfig):
+    """DeepSeek-R1-0528 renderer config (reasoning).
+
+    Unlike R1's, its template does not open the think block in the generation
+    prompt; the model writes ``<think>`` itself. It has no kwargs.
+    """
+
+    name: Literal["deepseek-r1-0528"] = "deepseek-r1-0528"
 
 
 class DeepSeekV4RendererConfig(BaseRendererConfig):
@@ -1234,8 +1203,9 @@ class CustomRendererConfig(BaseRendererConfig):
 RendererConfig = Annotated[
     Union[
         AutoRendererConfig,
-        DefaultRendererConfig,
         Qwen3RendererConfig,
+        Qwen3Instruct2507RendererConfig,
+        Qwen3Thinking2507RendererConfig,
         PrimeQwen3RendererConfig,
         Qwen35RendererConfig,
         Qwen36RendererConfig,
@@ -1266,8 +1236,10 @@ RendererConfig = Annotated[
         Nemotron35RendererConfig,
         DeepSeekV3RendererConfig,
         DeepSeekR1RendererConfig,
+        DeepSeekR10528RendererConfig,
         DeepSeekV4RendererConfig,
         DeepSeekV41RendererConfig,
+        Intellect3RendererConfig,
         Intellect4RendererConfig,
         CustomRendererConfig,
     ],
@@ -1289,8 +1261,9 @@ that renderer supports. Bogus combinations (e.g. ``add_vision_id`` under
 # auto config's ``thinking_retention`` field is carried over.
 _CONFIG_BY_NAME: dict[str, type[BaseRendererConfig]] = {
     "auto": AutoRendererConfig,
-    "default": DefaultRendererConfig,
     "qwen3": Qwen3RendererConfig,
+    "qwen3-instruct-2507": Qwen3Instruct2507RendererConfig,
+    "qwen3-thinking-2507": Qwen3Thinking2507RendererConfig,
     "prime-qwen3": PrimeQwen3RendererConfig,
     "qwen3.5": Qwen35RendererConfig,
     "qwen3.6": Qwen36RendererConfig,
@@ -1321,8 +1294,10 @@ _CONFIG_BY_NAME: dict[str, type[BaseRendererConfig]] = {
     "nemotron-3.5": Nemotron35RendererConfig,
     "deepseek-v3": DeepSeekV3RendererConfig,
     "deepseek-r1": DeepSeekR1RendererConfig,
+    "deepseek-r1-0528": DeepSeekR10528RendererConfig,
     "deepseek-v4": DeepSeekV4RendererConfig,
     "deepseek-v4.1": DeepSeekV41RendererConfig,
+    "intellect-3": Intellect3RendererConfig,
     "intellect-4": Intellect4RendererConfig,
 }
 
@@ -1353,7 +1328,7 @@ def config_from_name(name: str) -> BaseRendererConfig | None:
 __all__ = [
     "AutoRendererConfig",
     "BaseRendererConfig",
-    "DefaultRendererConfig",
+    "DeepSeekR10528RendererConfig",
     "DeepSeekR1RendererConfig",
     "DeepSeekV3RendererConfig",
     "DeepSeekV4RendererConfig",
@@ -1366,6 +1341,7 @@ __all__ = [
     "Gemma4RendererConfig",
     "GptOssRendererConfig",
     "Hy3RendererConfig",
+    "INKLING2_EFFORT_MAP",
     "INKLING_EFFORT_MAP",
     "Inkling2RendererConfig",
     "InklingRendererConfig",
@@ -1386,7 +1362,9 @@ __all__ = [
     "Qwen35RendererConfig",
     "Qwen36RendererConfig",
     "Qwen38RendererConfig",
+    "Qwen3Instruct2507RendererConfig",
     "Qwen3RendererConfig",
+    "Qwen3Thinking2507RendererConfig",
     "Qwen3VLRendererConfig",
     "Qwen4RendererConfig",
     "RendererConfig",

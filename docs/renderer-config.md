@@ -27,10 +27,14 @@ product in `tests/test_parity.py`.
 | Renderer | Config class | Template fields | Renderer-only fields |
 | --- | --- | --- | --- |
 | Qwen3 | `Qwen3RendererConfig` | `enable_thinking` | - |
+| Qwen3 / Qwen3-Next Instruct-2507 | `Qwen3Instruct2507RendererConfig` | - | - |
+| Qwen3 / Qwen3-Next Thinking-2507 | `Qwen3Thinking2507RendererConfig` | - | - |
 | PrimeIntellect Qwen3 | `PrimeQwen3RendererConfig` | - | - |
+| INTELLECT-3 / 3.1 | `Intellect3RendererConfig` | - | - |
 | Qwen3.5 | `Qwen35RendererConfig` | `enable_thinking`, `add_vision_id` | `image_cache_max` |
 | Qwen3.6 | `Qwen36RendererConfig` | `enable_thinking`, `add_vision_id`, `preserve_thinking` | `image_cache_max` |
 | Qwen3.8 | `Qwen38RendererConfig` | `enable_thinking`, `add_vision_id`, `preserve_thinking`, `reasoning_effort` | `image_cache_max` |
+| Qwen4 | `Qwen4RendererConfig` | `enable_thinking`, `preserve_thinking`, `reasoning_effort` | `image_cache_max` |
 | Qwen3-VL | `Qwen3VLRendererConfig` | `add_vision_id` | `image_cache_max` |
 | Gemma 4 | `Gemma4RendererConfig` | `enable_thinking`, `preserve_thinking` | `image_cache_max` |
 | GLM-5 / 5.1 | `GLM5RendererConfig` / `GLM51RendererConfig` | `enable_thinking`, `clear_thinking` | - |
@@ -42,19 +46,20 @@ product in `tests/test_parity.py`.
 | Kimi K2 | `KimiK2RendererConfig` | - | `enable_thinking` |
 | Kimi K2.5 / 2.6 | `KimiK25RendererConfig` | `thinking` | `image_cache_max` |
 | Inkling / Inkling-Small | `InklingRendererConfig` | `reasoning_effort` | `image_cache_max`, `audio_cache_max` |
-| Inkling 2 Small / Mini | `Inkling2RendererConfig` | `reasoning_effort` | `tool_parser`, `reasoning_parser` |
+| Inkling 2 Small / Mini | `Inkling2RendererConfig` | `reasoning_effort` | - |
 | Laguna XS.2 | `LagunaXS2RendererConfig` | `enable_thinking`, `render_assistant_messages_raw` | - |
 | Laguna M.1 | `LagunaM1RendererConfig` | `enable_thinking`, `render_assistant_messages_raw` | - |
 | Laguna XS-2.1 | `LagunaXS21RendererConfig` | `enable_thinking` | - |
 | Laguna S-2.1 | `LagunaS21RendererConfig` | `enable_thinking`, `preserve_thinking` | - |
 | Llama 3 | `Llama3RendererConfig` | `date_string`, `tools_in_user_message` | - |
-| MiniMax M2 | `MiniMaxM2RendererConfig` | `model_identity` | - |
+| MiniMax M2 / M2.1 / M2.5 | `MiniMaxM2RendererConfig` | `model_identity` | - |
 | Nemotron-3 Nano / Super | `Nemotron3RendererConfig` | `enable_thinking`, `truncate_history_thinking`, `low_effort` | - |
 | Nemotron-3 Ultra | `Nemotron3UltraRendererConfig` | `enable_thinking`, `truncate_history_thinking`, `medium_effort` | - |
 | Nemotron-3.5 Lightning | `Nemotron35RendererConfig` | `enable_thinking`, `truncate_history_thinking` | - |
 | DeepSeek V3 | `DeepSeekV3RendererConfig` | - | - |
-| DeepSeek R1 | `DeepSeekR1RendererConfig` | - | - |
-| DeepSeek V4 Flash 0731 | `DeepSeekV4RendererConfig` | `enable_thinking`, `drop_thinking`, `reasoning_effort` | - |
+| DeepSeek R1 / R1-0528 | `DeepSeekR1RendererConfig` / `DeepSeekR10528RendererConfig` | - | - |
+| DeepSeek V4 Flash 0731 / V4.1 Flash | `DeepSeekV4RendererConfig` / `DeepSeekV41RendererConfig` | `enable_thinking`, `drop_thinking`, `reasoning_effort` | - |
+| INTELLECT-4 | `Intellect4RendererConfig` | `depth` | - |
 
 Configs are frozen value objects. To override a field, construct a new instance
 or call `config.model_copy(update={...})`.
@@ -88,17 +93,10 @@ Unknown kwargs, renderer-only fields, or kwargs that conflict with an explicit
 `thinking_retention` fail at construction. Renderer-only options remain valid
 when supplied through the typed config itself.
 
-Auto-resolution fails loudly for VLMs without an exact registered renderer.
-Text-only unknown models fall back to `DefaultRenderer`, unless
-`AutoRendererConfig(thinking_retention=...)` was set. The default renderer
-cannot implement selective bridge retention, so that combination raises.
-`AutoRendererConfig` with `chat_template_kwargs` also raises for unknown models,
-because renderers cannot validate those kwargs without a concrete renderer.
-Use an explicit model-specific config, or `DefaultRendererConfig(...)` when you
-intentionally want opaque `apply_chat_template` kwargs. Even for the default
-renderer, typed fields such as `tool_parser`, `reasoning_parser`, and
-`thinking_retention` must be passed through the config rather than through the
-opaque kwargs mapping.
+Auto-resolution raises for a model that is not in `MODEL_RENDERER_MAP`. If the
+model keeps a supported model's chat template, pass that renderer's config. If
+it has its own template, write a [custom renderer](custom-renderers.md) and pass
+`CustomRendererConfig`.
 
 ## `thinking_retention`
 
@@ -141,7 +139,8 @@ the knobs its template actually exposes:
 | Qwen3.5 | `enable_thinking=False -> all`, else `tool_cycle` |
 | Qwen3.6 | `preserve_thinking=True -> all`; else `enable_thinking=False -> all`; else `tool_cycle` |
 | Qwen3.8 | `preserve_thinking=True -> all`; else `enable_thinking=False -> all`; else `tool_cycle` |
-| Gemma 4 | `enable_thinking=False -> all`; else `tool_cycle` |
+| Qwen4 | `preserve_thinking=True -> all`; else thinking off `-> all`; else `tool_cycle` |
+| Gemma 4 | `enable_thinking=False -> all`, else `tool_cycle` |
 | GLM-5 / 5.1 | `clear_thinking=False -> all`; else `enable_thinking=False -> all`; else `tool_cycle` |
 | GLM-5.3 / 5.3 Flash | `clear_thinking=False -> all`, else `tool_cycle` |
 | GLM-4.5 | `enable_thinking=False -> all`, else `tool_cycle` |
@@ -150,10 +149,10 @@ the knobs its template actually exposes:
 | Hy3 | `preserved_thinking=True -> all`, else `tool_cycle` |
 | Kimi K2.5 / 2.6 | `thinking=False -> all`, else `tool_cycle` |
 | Nemotron-3 / 3.5 | `truncate_history_thinking=False -> all`; else `enable_thinking=False -> all`; else `tool_cycle` |
-| DeepSeek R1 | `template` |
-| DeepSeek V4 Flash 0731 | `enable_thinking=False` or `drop_thinking=False -> all`, else `tool_cycle` |
+| DeepSeek R1 / R1-0528 | `template` |
+| DeepSeek V4 Flash 0731 / V4.1 Flash | `enable_thinking=False` or `drop_thinking=False -> all`, else `tool_cycle` |
 | MiniMax M2 | `tool_cycle` |
-| DeepSeek V3, Qwen3-VL, Kimi K2, Laguna XS.2 / M.1 / XS-2.1 / S-2.1, Llama 3, Inkling, Inkling 2 | `all` |
+| DeepSeek V3, Qwen3-VL, Kimi K2, Laguna XS.2 / M.1 / XS-2.1 / S-2.1, Llama 3, Inkling, Inkling 2, INTELLECT-4 | `all` |
 | PrimeIntellect Qwen3 | `all` |
 
 Config construction raises when an explicit template knob directly contradicts
@@ -164,37 +163,13 @@ GLM5RendererConfig(clear_thinking=False, thinking_retention="tool_cycle")
 # ValueError: clear_thinking=False implies thinking_retention="all"
 ```
 
+Gemma 4 rejects `enable_thinking=True` with `thinking_retention="all"`: its
+template removes the reasoning of turns without tool calls before the last user
+message, and `preserve_thinking=True` only keeps it on tool-call turns.
+
 Generation-only no-thinking knobs, such as `enable_thinking=False`, do not
 conflict with an explicit conservative `thinking_retention="tool_cycle"`. They
 only change the derived default when `thinking_retention` is unset.
-
-## `DefaultRendererConfig`
-
-`DefaultRenderer` wraps `tokenizer.apply_chat_template` for unsupported
-text-only models. Its config sets `extra="allow"` so unknown fields are
-forwarded as Jinja kwargs:
-
-```python
-from renderers import create_renderer, DefaultRendererConfig
-
-r = create_renderer(
-    tokenizer,
-    DefaultRendererConfig(
-        tool_parser="qwen3",
-        reasoning_parser="think",
-        enable_thinking=False,
-        custom_jinja_kwarg=True,
-    ),
-)
-```
-
-`tool_parser` and `reasoning_parser` configure `DefaultRenderer` itself. Every
-other extra field lands in `model_extra` and is forwarded to
-`apply_chat_template`.
-
-`DefaultRenderer` rejects explicit `thinking_retention` and the removed
-`preserve_*` flags. Its bridge always returns `None`, because the template's
-turn-close structure is opaque to the renderer.
 
 ## Downstream integration
 

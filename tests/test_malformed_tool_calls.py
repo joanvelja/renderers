@@ -405,6 +405,28 @@ def test_repetition_inside_an_argument_does_not_raise(model):
             )
 
 
+@pytest.mark.parametrize("model", _PARSERS)
+def test_cut_call_has_no_half_written_argument(model):
+    """Half of a command must not look like a whole one, wherever the call is cut."""
+    tokenizer = load_test_tokenizer(model)
+    renderer = create_renderer(tokenizer)
+    tools = [{"type": "function", "function": _TOOLS[0]}]
+    arguments = {"a": "rm -rf /data/tmp", "b": "x y"}
+    function = {"name": "f", "arguments": arguments}
+    call = {"id": "functions.f:0", "type": "function", "function": function}
+    messages = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "", "tool_calls": [call]},
+    ]
+    prompt = renderer.render_ids(messages[:1], tools=tools)
+    completion = renderer.render_ids(messages, tools=tools)[len(prompt) :]
+    assert renderer.parse_response(completion, tools=tools).tool_calls
+    for end in range(len(completion)):
+        for cut in renderer.parse_response(completion[:end], tools=tools).tool_calls:
+            if isinstance(cut.arguments, dict):
+                assert cut.arguments.items() <= arguments.items()
+
+
 def test_deepseek_v4_span_starts_after_the_text():
     """An emoji is several tokens, which all belong to the text."""
     tokenizer = load_test_tokenizer(_V4)

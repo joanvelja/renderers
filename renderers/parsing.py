@@ -75,19 +75,24 @@ def _split_calls(
     return calls
 
 
-def _parameter_re(opening: str, params: Mapping[str, Any]) -> re.Pattern[str]:
-    """Match ``(name, value)`` pairs. ``opening`` has ``%s`` for the name.
+def _parameters(
+    text: str, opening: str, params: Mapping[str, Any], *, closed: bool
+) -> list[tuple[str, str]]:
+    """Return the ``(name, value)`` pairs of a call. ``opening`` has ``%s`` for the name.
 
     A parameter without its closing tag ends where the next one starts, or with
-    the call. A tag that names no parameter of the tool is text, and so is one
-    in the middle of a line.
+    the call. If the call isn't ``closed``, that last value may be half-written:
+    like vLLM, leave it out. A tag that names no parameter of the tool is text,
+    and so is one in the middle of a line.
     """
     known = "|".join(map(re.escape, params)) or "[^<>]*"
     next_tag = f"(?=[ \\t]*{opening % f'(?:{known})'})"
-    return re.compile(
-        f"{opening % '([^<>]*?)'}(.*?)(?:</parameter>|(?:\\n|(?<=>)){next_tag}|\\n?\\Z)",
+    pairs = re.finditer(
+        f"{opening % '([^<>]*?)'}(.*?)(?:</parameter>|(?:\\n|(?<=>)){next_tag}|(\\n?\\Z))",
+        text,
         re.DOTALL,
     )
+    return [(pair[1], pair[2]) for pair in pairs if closed or pair[3] is None]
 
 
 # Schema coercion follows vLLM v0.35.0:
@@ -619,8 +624,9 @@ def _parse_xml_function_blocks(
         params = param_index.get(name, {})
         arguments: dict = {}
         any_fallback = False
-        parameter_re = _parameter_re("<parameter=%s>", params)
-        for arg_name, arg_value in parameter_re.findall(params_text):
+        for arg_name, arg_value in _parameters(
+            params_text, "<parameter=%s>", params, closed=closed
+        ):
             arg_value = arg_value.removeprefix("\n").removesuffix("\n")
             value, used_fallback = _coerce_arg_value(arg_value, params.get(arg_name))
             arguments[arg_name] = value
@@ -1583,8 +1589,9 @@ def parse_minimax(
                     params = param_index.get(name, {})
                     arguments: dict = {}
                     any_json_fallback = False
-                    parameter_re = _parameter_re(_MINIMAX_PARAMETER, params)
-                    for pname, pval in parameter_re.findall(body, header.end()):
+                    for pname, pval in _parameters(
+                        body[header.end() :], _MINIMAX_PARAMETER, params, closed=closed
+                    ):
                         value, used_fallback = _coerce_arg_value(
                             pval, params.get(pname)
                         )

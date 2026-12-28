@@ -22,7 +22,7 @@ Pass the prompt you sampled from as `prompt_ids`. Many prompts already open the 
 | --- | --- |
 | `OK` | Can be executed |
 | `INVALID_JSON` | The arguments can't be decoded |
-| `UNCLOSED_BLOCK` | The completion ends inside the call |
+| `UNCLOSED_BLOCK` | The completion ends inside the call. An unfinished argument is left out, or `arguments` is the text so far |
 | `MISSING_NAME` | No function name |
 | `MALFORMED_STRUCTURE` | The call doesn't follow the format |
 | `UNKNOWN_TOOL` | Not one of `tools`. Only GLM, MiniMax and Gemma 4 check this |

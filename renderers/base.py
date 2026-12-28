@@ -254,6 +254,22 @@ class MediaPlaceholder:
     part: Mapping[str, Any]
 
 
+def _raw_media_data(
+    media: list[MediaPlaceholder], previous: MultiModalData | None = None
+) -> MultiModalData | None:
+    """Combine absolute raw placements without modifying a reusable prefix."""
+    if not media:
+        return previous
+    ranges = (
+        {kind: list(items) for kind, items in previous.mm_placeholders.items()}
+        if previous is not None
+        else {}
+    )
+    for item in media:
+        ranges.setdefault(item.kind, []).append(PlaceholderRange(item.offset, 1))
+    return MultiModalData(mm_placeholders=ranges)
+
+
 @dataclass
 class RenderedTokens:
     """Result of rendering messages to tokens.
@@ -337,10 +353,10 @@ class RenderedTokens:
     provide the signal.
 
     ``multi_modal_data`` is populated by multimodal renderers (e.g.
-    ``Qwen3VLRenderer``) when image / video content parts are present;
-    text-only renderers leave it as ``None``.
+    ``Qwen3VLRenderer``) when media are present. With ``process_multimodal=False``
+    it holds only placeholder ranges, including those from a supplied prefix.
 
-    ``media`` lists the images and audio clips in prompt order when rendering
+    ``media`` lists the images, audio clips and videos in prompt order when rendering
     with ``process_multimodal=False``. After a bridge it has only those of the
     new messages.
     """
@@ -912,16 +928,10 @@ class MultimodalRenderer(Renderer, Protocol):
     signature below.
     """
 
-    @property
-    def mm_token_type_id_map(self) -> dict[int, int]:
-        """Map from special-token IDs to per-token modality markers.
-
-        Convention: ``1`` = image placeholder (e.g. ``<|image_pad|>``),
-        ``2`` = video placeholder (e.g. ``<|video_pad|>``). The
-        orchestrator stamps these onto each rendered token to drive
-        the trainer's vision-encoder slicing logic.
-        """
-        ...
+    is_multimodal: bool
+    """``True`` on renderers that place media placeholders. Placeholder
+    positions are reported in ``MultiModalData.mm_placeholders``; token ids
+    never identify media."""
 
     def bridge_to_next_turn(
         self,
@@ -1828,7 +1838,9 @@ def build_training_sample(
     ``None`` preserves the existing mask.
 
     With ``process_multimodal=False``, images aren't processed: each one is a
-    single token, listed in ``media``, that the caller has to expand.
+    single token, listed in ``media``, that the caller has to expand. Training
+    includes model-specific image delimiters such as Gemma 4's begin and end
+    tokens. Inference leaves those to the engine.
     """
     if message_loss_mask is not None:
         if len(message_loss_mask) != len(messages):
@@ -1923,9 +1935,14 @@ def build_training_sample(
                 loss_mask[k] and msg_idx >= 0 and bool(message_loss_mask[msg_idx])
             )
 
-    # Surface the multimodal payload for VLM renderers. ``None`` for text
-    # renderers and for text-only samples (empty media) so downstream
-    # ``multi_modal_data is not None`` is a reliable "has media" check.
+    if raw_media:
+        # A training caller repeats each image token. Some engines also
+        # insert delimiters around it, which training must supply itself.
+        frame = getattr(renderer, "raw_training_image_frame", None)
+        if frame is not None and rendered.media:
+            return _frame_training_images(rendered, token_ids, loss_mask, frame)
+        return RenderedTrainingSample(token_ids, loss_mask, media=rendered.media)
+
     mm = rendered.multi_modal_data
     if mm is not None and mm.is_empty():
         mm = None
@@ -1941,6 +1958,38 @@ def build_training_sample(
         mm_token_type_ids=mm_token_type_ids,
         media=rendered.media,
     )
+
+
+def _frame_training_images(
+    rendered: RenderedTokens,
+    token_ids: list[int],
+    loss_mask: list[bool],
+    frame: tuple[int, int],
+) -> RenderedTrainingSample:
+    """Frame only placed images. Preserve text that happens to use their token ID."""
+    ids: list[int] = []
+    mask: list[bool] = []
+    media: list[MediaPlaceholder] = []
+    start = 0
+    for part in rendered.media:
+        offset = part.offset
+        ids.extend(token_ids[start:offset])
+        mask.extend(loss_mask[start:offset])
+        if part.kind == "image":
+            # User/tool body supervision excludes the template delimiters.
+            train_frame = rendered.sampled_mask[offset] and loss_mask[offset]
+            ids.append(frame[0])
+            mask.append(train_frame)
+        media.append(MediaPlaceholder(part.kind, len(ids), part.part))
+        ids.append(token_ids[offset])
+        mask.append(loss_mask[offset])
+        if part.kind == "image":
+            ids.append(frame[1])
+            mask.append(train_frame)
+        start = offset + 1
+    ids.extend(token_ids[start:])
+    mask.extend(loss_mask[start:])
+    return RenderedTrainingSample(ids, mask, media=media)
 
 
 def _common_prefix_len(a: list[int], b: list[int]) -> int:

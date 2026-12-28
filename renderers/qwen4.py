@@ -334,6 +334,7 @@ class _Qwen4Stream(TokenStream):
 class Qwen4Renderer(TokenRenderer):
     """Deterministic message-to-token renderer for Qwen4 models."""
 
+    is_multimodal = True
     supports_process_multimodal = True
     supports_previous_tool_call_ids = True
     _config_cls: type = Qwen4RendererConfig
@@ -768,7 +769,7 @@ class Qwen4Renderer(TokenRenderer):
         out = _Qwen4Stream(
             self,
             previous_ids,
-            previous_multi_modal_data if process_multimodal else None,
+            previous_multi_modal_data,
         )
 
         # Trailing newline after the previous assistant's <|im_end|>.

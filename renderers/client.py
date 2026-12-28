@@ -29,6 +29,7 @@ from renderers.base import (
     ToolCallParseStatus,
     ToolSpec,
     _require_transformers,
+    render_order,
 )
 
 _request_logger = logging.getLogger("renderers.client")
@@ -738,8 +739,10 @@ async def generate(
     mm_placeholders, kwargs_data) before POSTing. The serializer imports
     ``vllm.*`` lazily so text-only consumers never pay for the import.
     With ``process_multimodal=False``, rendering skips image processing and
-    the request carries ``content_parts`` with ``return_token_ids=true``;
-    vLLM returns the expanded prompt and multimodal placeholder ranges.
+    the request carries ``content_parts`` with their logical placeholder ranges
+    and ``return_token_ids=true``. Prebuilt raw prompts must supply these ranges
+    via ``multi_modal_data`` or ``prompt_attribution``. vLLM returns the expanded
+    prompt and multimodal placeholder ranges.
 
     ``max_prompt_len`` controls the pre-flight overflow check. When the
     rendered prompt is strictly longer than the cap, the request is never
@@ -802,7 +805,9 @@ async def generate(
             return (
                 list(prompt_ids),
                 renderer.get_stop_token_ids(),
-                multi_modal_data,
+                multi_modal_data
+                if multi_modal_data is not None or prompt_attribution is None
+                else prompt_attribution.multi_modal_data,
                 prompt_attribution,
             )
         render_kwargs: dict[str, Any] = {}
@@ -855,6 +860,8 @@ async def generate(
     content_parts = (
         _content_parts(messages, renderer=renderer) if not process_multimodal else None
     )
+    if content_parts is not None and (content_parts or mm_data is not None):
+        _attach_placeholders(content_parts, mm_data, len(prompt_ids))
     features = (
         _build_mm_features(renderer, mm_data)
         if process_multimodal and mm_data and not mm_data.is_empty()
@@ -1017,6 +1024,11 @@ def _content_parts(
     order_messages = getattr(renderer, "messages_in_prompt_order", None)
     if order_messages is not None:
         messages = order_messages(messages)
+    elif hasattr(renderer, "render_order"):
+        order = render_order(renderer, messages)
+        if order is None:
+            raise ValueError("Cannot determine the prompt order of raw media.")
+        messages = [messages[i] for i in order]
     parts: list[dict[str, Any]] = []
     for message in messages:
         content = message.get("content")
@@ -1040,6 +1052,53 @@ def _content_parts(
                 raise ValueError(f"{part_type} content part is missing a URL")
             parts.append({"type": _MEDIA_URL_TYPES[part_type], "url": url})
     return parts
+
+
+def _attach_placeholders(
+    content_parts: list[dict[str, Any]],
+    mm_data: MultiModalData | None,
+    prompt_length: int,
+) -> None:
+    """Pair each raw media part with the prompt range where the renderer placed it.
+
+    The engine expands media at these ranges, so a placeholder token id that
+    appears anywhere else (sampled by the model, or in text) stays text.
+    """
+    if mm_data is None:
+        raise ValueError("Raw media require explicit placeholder ranges.")
+    placeholders = [
+        (modality, placeholder)
+        for modality, ranges in mm_data.mm_placeholders.items()
+        for placeholder in ranges
+    ]
+    if len(placeholders) != len(content_parts):
+        raise ValueError(
+            f"Renderer placed {len(placeholders)} media placeholders for "
+            f"{len(content_parts)} media content parts."
+        )
+    seen: set[int] = set()
+    for _, placeholder in placeholders:
+        if (
+            type(placeholder.offset) is not int
+            or not 0 <= placeholder.offset < prompt_length
+            or placeholder.offset in seen
+            or type(placeholder.length) is not int
+            or placeholder.length != 1
+        ):
+            raise ValueError(
+                "Each raw media placeholder must cover one distinct token in the prompt."
+            )
+        seen.add(placeholder.offset)
+    placeholders.sort(key=lambda pair: pair[1].offset)
+    for part, (modality, placeholder) in zip(content_parts, placeholders):
+        if part["type"] != f"{modality}_url":
+            raise ValueError(
+                f"Renderer placed {modality} for a {part['type']} content part."
+            )
+        part["placeholder"] = {
+            "offset": placeholder.offset,
+            "length": placeholder.length,
+        }
 
 
 def _build_mm_features(

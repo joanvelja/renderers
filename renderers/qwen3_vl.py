@@ -226,6 +226,7 @@ class Qwen3VLRenderer(TokenRenderer):
         """Whether full renders preserve completed conversation prefixes."""
         return True
 
+    is_multimodal = True
     supports_process_multimodal = True
 
     def __init__(
@@ -534,7 +535,6 @@ class Qwen3VLRenderer(TokenRenderer):
         # correctly.
         if (
             self.config.add_vision_id
-            and process_multimodal
             and previous_multi_modal_data is None
             and self._vision_start in previous_ids
         ):
@@ -543,22 +543,15 @@ class Qwen3VLRenderer(TokenRenderer):
         em = BufferedTokenStream(
             self._tokenizer,
             previous_ids,
-            previous_multi_modal_data if process_multimodal else None,
+            previous_multi_modal_data,
         )
 
-        # Seed the vision counters from any prior-turn images / videos
-        # the bridge was handed via ``previous_multi_modal_data``. The
-        # ``add_vision_id`` template numbers placeholders across the
-        # whole conversation, so a new turn's first image is
-        # ``Picture {prev_total + 1}``. The bridge can't recover this
-        # count from raw token ids, so callers must thread
-        # ``previous_multi_modal_data`` through when they want
-        # ``add_vision_id`` parity across turns.
-        images_before = 0
-        if process_multimodal and previous_multi_modal_data is not None:
-            images_before = len(previous_multi_modal_data.mm_items.get("image", []))
-        elif not process_multimodal:
-            images_before = previous_ids.count(self._image_pad)
+        # Number only placed images, even if a literal or sampled pad is present.
+        images_before = (
+            len(previous_multi_modal_data.mm_placeholders.get("image", []))
+            if previous_multi_modal_data is not None
+            else 0
+        )
         render_media_content = partial(
             self._emit_media_content, em, count(images_before + 1), process_multimodal
         )

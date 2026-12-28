@@ -90,6 +90,7 @@ class InklingRenderer(InklingMessageRenderer):
     """
 
     _prompt_opens_turn = True
+    is_multimodal = True
     supports_process_multimodal = True
 
     def __init__(
@@ -374,7 +375,7 @@ class InklingRenderer(InklingMessageRenderer):
         out = TokenStream(
             self._tokenizer,
             previous_ids,
-            previous_multi_modal_data if process_multimodal else None,
+            previous_multi_modal_data,
             encode=self._encode,
         )
         out.raw_media = not process_multimodal

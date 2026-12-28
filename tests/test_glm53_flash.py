@@ -17,6 +17,7 @@ import httpx
 import pytest
 from openai import AsyncOpenAI
 
+from renderers.base import PlaceholderRange
 from renderers.client import generate
 
 pytestmark = pytest.mark.model
@@ -151,8 +152,16 @@ def test_one_image_placeholder_per_image():
     rendered = _render(
         [{"role": "user", "content": [IMAGE, {"type": "text", "text": "x"}, IMAGE]}]
     )
-    assert rendered.token_ids.count(_token("<|image|>")) == 2
-    assert rendered.multi_modal_data is None
+    image = _token("<|image|>")
+    assert rendered.multi_modal_data is not None
+    assert rendered.multi_modal_data.mm_placeholders == {
+        "image": [
+            PlaceholderRange(offset=k, length=1)
+            for k, token_id in enumerate(rendered.token_ids)
+            if token_id == image
+        ]
+    }
+    assert len(rendered.multi_modal_data.mm_placeholders["image"]) == 2
 
 
 def test_image_attribution():
@@ -205,6 +214,10 @@ def test_bridge_tool_response_image_matches_full_render():
         prompt_ids + completion_ids
     )
     assert bridged.token_ids == full_ids
+    assert (
+        bridged.multi_modal_data.mm_placeholders
+        == _render(messages, tools=TOOLS).multi_modal_data.mm_placeholders
+    )
 
 
 def test_bridge_user_image_matches_full_render():
@@ -345,10 +358,14 @@ async def test_generate_keeps_parallel_images_in_prompt_order(prompt_source, lay
     messages = _parallel_image_results(layout)
     original_messages = deepcopy(messages)
     prompt_ids = None
+    attribution = None
+    mm_data = None
     if prompt_source == "prebuilt":
         prompt_ids = _reference(messages, tools=TOOLS)
+        mm_data = _render(messages, tools=TOOLS).multi_modal_data
     elif prompt_source == "bridge":
-        prior_prompt = _render(messages, tools=TOOLS).token_ids
+        prior = _render(messages, tools=TOOLS)
+        prior_prompt = prior.token_ids
         completion = tok.encode("</think>Done.<|user|>", add_special_tokens=False)
         new_messages = [{"role": "user", "content": "Continue."}]
         bridged = renderer.bridge_to_next_turn(
@@ -357,8 +374,10 @@ async def test_generate_keeps_parallel_images_in_prompt_order(prompt_source, lay
             new_messages,
             tools=TOOLS,
             process_multimodal=False,
+            previous_multi_modal_data=prior.multi_modal_data,
         )
         assert bridged is not None
+        attribution = bridged
         prompt_ids = bridged.token_ids
         messages += [{"role": "assistant", "content": "Done."}, *new_messages]
 
@@ -397,6 +416,8 @@ async def test_generate_keeps_parallel_images_in_prompt_order(prompt_source, lay
             messages=messages,
             tools=TOOLS,
             prompt_ids=prompt_ids,
+            prompt_attribution=attribution,
+            multi_modal_data=mm_data,
             process_multimodal=False,
         )
 
@@ -406,6 +427,11 @@ async def test_generate_keeps_parallel_images_in_prompt_order(prompt_source, lay
         "https://example.com/a.png",
         "https://example.com/a.png",
         "https://example.com/b.png",
+    ]
+    assert [part["placeholder"] for part in requests[0]["content_parts"]] == [
+        {"offset": i, "length": 1}
+        for i, t in enumerate(requests[0]["token_ids"])
+        if t == _token("<|image|>")
     ]
     assert len(result["mm_placeholders"]["image"]) == 4
     assert messages[: len(original_messages)] == original_messages

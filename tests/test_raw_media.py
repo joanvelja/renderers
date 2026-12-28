@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from renderers import create_renderer
-from renderers.base import build_training_sample, is_multimodal
+from renderers.base import PlaceholderRange, build_training_sample, is_multimodal
 from tests.model_assets import load_test_processor, load_test_tokenizer
 
 pytestmark = [pytest.mark.model, pytest.mark.multimodal]
@@ -112,17 +112,18 @@ def _collapse(rendered, model):
     ]
 
 
-def _assert_media(renderer, rendered, parts):
+def _assert_media(rendered, parts):
     assert [m.part for m in rendered.media] == parts
     offsets = [m.offset for m in rendered.media]
     assert offsets == sorted(set(offsets))
+    expected = {}
     for media in rendered.media:
-        if media.kind == "image":
-            assert rendered.token_ids[media.offset] in renderer.mm_token_type_id_map
+        expected.setdefault(media.kind, []).append(PlaceholderRange(media.offset, 1))
         if rendered.message_indices[media.offset] >= 0:
             assert rendered.is_content[media.offset]
-    images = [t for t in rendered.token_ids if t in renderer.mm_token_type_id_map]
-    assert len(images) == sum(m.kind == "image" for m in rendered.media)
+    assert rendered.multi_modal_data.mm_placeholders == expected
+    assert not rendered.multi_modal_data.mm_hashes
+    assert not rendered.multi_modal_data.mm_items
 
 
 @pytest.mark.parametrize("model", PROCESSED + RAW_ONLY)
@@ -145,8 +146,7 @@ def test_matches_the_official_template(model):
         pad = tokenizer.convert_tokens_to_ids("<|unused_200054|>")
         expected = [t for t in expected if t != pad]
     assert rendered.token_ids == expected
-    assert rendered.multi_modal_data is None
-    _assert_media(renderer, rendered, [first, second, first])
+    _assert_media(rendered, [first, second, first])
 
 
 @pytest.mark.parametrize("model", PROCESSED)
@@ -173,8 +173,13 @@ def test_expands_to_the_processed_render(model):
 
 @pytest.mark.parametrize("model", PROCESSED + RAW_ONLY)
 def test_bridge_continues_the_raw_prompt(model):
-    config = type(_renderer(model).config)(thinking_retention="all")
-    renderer = create_renderer(load_test_tokenizer(model), config)
+    tokenizer = load_test_tokenizer(model)
+    config_type = type(create_renderer(tokenizer).config)
+    numbered = "add_vision_id" in config_type.model_fields
+    config = config_type(
+        thinking_retention="all", **({"add_vision_id": True} if numbered else {})
+    )
+    renderer = create_renderer(tokenizer, config)
     first = _image(model, "https://example.invalid/a.png")
     second = _image(model, "https://example.invalid/b.png")
     prompt = renderer.render(
@@ -182,24 +187,43 @@ def test_bridge_continues_the_raw_prompt(model):
         add_generation_prompt=True,
         process_multimodal=False,
     )
-    # A short answer. Its content doesn't matter for the images.
-    answer = load_test_tokenizer(model).encode("Yes.", add_special_tokens=False)
-    completion = [*answer, renderer.get_stop_token_ids()[0]]
+    # Sample the marker and repeat it in text before the second real image.
+    # Neither may acquire a range or advance the image counter.
+    [previous_image] = prompt.multi_modal_data.mm_placeholders["image"]
+    pad = prompt.token_ids[previous_image.offset]
+    literal = {"type": "text", "text": f"See {tokenizer.decode([pad])}."}
+    new = [{"role": "user", "content": [literal, second]}]
+    thinking = tokenizer.decode(prompt.token_ids).rstrip().endswith("<think>")
+    answer = tokenizer.encode(
+        "</think>Yes." if thinking else "Yes.", add_special_tokens=False
+    )
+    completion = [*answer, pad, renderer.get_stop_token_ids()[0]]
     bridged = renderer.bridge_to_next_turn(
         prompt.token_ids,
         completion,
-        [{"role": "user", "content": [second, {"type": "text", "text": "And now?"}]}],
+        new,
         process_multimodal=False,
+        previous_multi_modal_data=prompt.multi_modal_data,
     )
-    if bridged is None:
-        pytest.skip("this renderer renders such a turn again")
+    assert bridged is not None
     previous = [*prompt.token_ids, *completion]
     assert bridged.token_ids[: len(previous)] == previous
-    assert bridged.multi_modal_data is None
     [media] = bridged.media
     assert media.part == second
     assert media.offset >= len(previous)
-    assert bridged.token_ids[media.offset] in renderer.mm_token_type_id_map
+    assert prompt.multi_modal_data.mm_placeholders == {"image": [previous_image]}
+    assert bridged.multi_modal_data.mm_placeholders == {
+        "image": [previous_image, PlaceholderRange(media.offset, 1)]
+    }
+    assert bridged.token_ids[media.offset] == pad
+    assert media.offset == max(i for i, t in enumerate(bridged.token_ids) if t == pad)
+    if numbered:
+        assert "Picture 2:" in tokenizer.decode(bridged.token_ids[len(previous) :])
+
+    full = renderer.render(new, process_multimodal=False)
+    [placed] = full.multi_modal_data.mm_placeholders["image"]
+    assert placed.offset == max(i for i, t in enumerate(full.token_ids) if t == pad)
+    assert placed.length == 1
 
 
 @pytest.mark.parametrize("model", TOOL_IMAGES)
@@ -207,7 +231,7 @@ def test_images_in_tool_results(model):
     image = _image(model, "https://example.invalid/a.png")
     renderer = _renderer(model)
     rendered = renderer.render(_tool_chat(image), process_multimodal=False)
-    _assert_media(renderer, rendered, [image])
+    _assert_media(rendered, [image])
 
 
 def test_inkling_audio():
@@ -219,10 +243,47 @@ def test_inkling_audio():
     )
     [media] = rendered.media
     assert (media.kind, media.part) == ("audio", clip)
+    assert rendered.multi_modal_data.mm_placeholders == {
+        "audio": [PlaceholderRange(media.offset, 1)]
+    }
     tokens = load_test_tokenizer(model).convert_ids_to_tokens(
         rendered.token_ids[media.offset : media.offset + 3]
     )
     assert tokens == ["<|content_audio_input|>", "<|audio_end|>", "<|end_message|>"]
+
+
+def test_gemma_training_frames_only_placed_images():
+    Image = pytest.importorskip("PIL.Image")
+    model = "google/gemma-4-26B-A4B-it"
+    first = _image(model, Image.new("RGB", (224, 224)))
+    second = _image(model, Image.new("RGB", (448, 224)))
+    messages = [
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "literal <|image|>"}, first, second],
+        },
+        {"role": "assistant", "content": "Two."},
+    ]
+    renderer = _renderer(model)
+    raw = renderer.render(messages, process_multimodal=False)
+    train = build_training_sample(
+        renderer, messages, process_multimodal=False, content_sft_roles={"user"}
+    )
+    assert [m.offset for m in train.media] == [
+        m.offset + 2 * i + 1 for i, m in enumerate(raw.media)
+    ]
+    assert len(train.token_ids) == len(raw.token_ids) + 4
+    processed = build_training_sample(
+        _renderer(model, raw=False), messages, content_sft_roles={"user"}
+    )
+    repeats = np.ones(len(train.token_ids), dtype=int)
+    for m, r in zip(
+        train.media, processed.multi_modal_data.mm_placeholders["image"], strict=True
+    ):
+        repeats[m.offset] = r.length
+        assert train.loss_mask[m.offset - 1 : m.offset + 2] == [False, True, False]
+    assert np.repeat(train.token_ids, repeats).tolist() == processed.token_ids
+    assert np.repeat(train.loss_mask, repeats).tolist() == processed.loss_mask
 
 
 def test_training_sample_lists_unprocessed_images():
@@ -269,6 +330,9 @@ def test_qwen4_lists_audio_and_video():
     pads = [f"<|{k}_pad|>" for k in ("audio", "image", "video")]
     ids = [rendered.token_ids[m.offset] for m in rendered.media]
     assert renderer._tokenizer.convert_ids_to_tokens(ids) == pads
+    assert rendered.multi_modal_data.mm_placeholders == {
+        m.kind: [PlaceholderRange(m.offset, 1)] for m in rendered.media
+    }
 
 
 def test_training_sample_needs_a_renderer_with_raw_media(monkeypatch):

@@ -778,6 +778,7 @@ class Nemotron35Renderer(Nemotron3Renderer):
 
     _config_cls = Nemotron35RendererConfig
     _ultra = True
+    is_multimodal = True
     supports_process_multimodal = True
     supports_multimodal_bridge = False
 
@@ -899,29 +900,30 @@ class Nemotron35Renderer(Nemotron3Renderer):
         *,
         process_multimodal: bool,
     ) -> tuple[
-        list[Message], list[tuple[dict[str, Any], int, str]], list[dict[str, Any]]
+        list[Message],
+        list[tuple[dict[str, Any], int, str]],
+        list[tuple[int, dict[str, Any]]],
     ]:
         transformed: list[Message] = []
-        raw_images: list[dict[str, Any]] = []
+        placements: list[tuple[int, dict[str, Any]]] = []
         processed_images: list[tuple[dict[str, Any], int, str]] = []
-        for message in messages:
+        for index, message in enumerate(messages):
             copied = dict(message)
             content = message.get("content")
             if isinstance(content, list) and any(
                 _is_image_part(item) for item in content
             ):
                 logical_content, image_parts = self._logical_multimodal_content(content)
+                placements.extend((index, part) for part in image_parts)
                 if process_multimodal:
                     current_images = [self._process_image(part) for part in image_parts]
                     logical_content = self._expand_image_tokens(
                         logical_content, [item[1] for item in current_images]
                     )
                     processed_images.extend(current_images)
-                else:
-                    raw_images.extend(image_parts)
                 copied["content"] = logical_content
             transformed.append(copied)
-        return transformed, processed_images, raw_images
+        return transformed, processed_images, placements
 
     def render(
         self,
@@ -931,7 +933,7 @@ class Nemotron35Renderer(Nemotron3Renderer):
         add_generation_prompt: bool = False,
         process_multimodal: bool = True,
     ) -> RenderedTokens:
-        transformed, processed_images, raw_images = self._transform_multimodal_messages(
+        transformed, processed_images, placements = self._transform_multimodal_messages(
             messages, process_multimodal=process_multimodal
         )
 
@@ -940,38 +942,58 @@ class Nemotron35Renderer(Nemotron3Renderer):
             tools=tools,
             add_generation_prompt=add_generation_prompt,
         )
-        if raw_images:
-            offsets = [i for i, t in enumerate(rendered.token_ids) if t == self._image]
-            if len(offsets) != len(raw_images):
+        if not placements:
+            return rendered
+
+        # The Nemotron template permits explicit <image> slots within the
+        # message supplying the images. A literal in another message (e.g.
+        # sampled assistant text) cannot stand for one of them.
+        image_token_id = self._image_token_id()
+        owners = {index for index, _ in placements}
+        offsets = [
+            i
+            for i, t in enumerate(rendered.token_ids)
+            if t == image_token_id and rendered.message_indices[i] in owners
+        ]
+        placeholder_runs: list[PlaceholderRange] = []
+        cursor = 0
+        for i, (owner, _) in enumerate(placements):
+            length = processed_images[i][1] if process_multimodal else 1
+            if (
+                cursor >= len(offsets)
+                or rendered.message_indices[offsets[cursor]] != owner
+            ):
                 raise ValueError(
                     "Nemotron image content must contain one <image> placeholder per image."
                 )
-            media = [
-                MediaPlaceholder("image", offset, part)
-                for offset, part in zip(offsets, raw_images)
-            ]
-            return replace(rendered, media=media)
-        if not processed_images:
-            return rendered
-
-        image_token_id = self._image_token_id()
-        placeholder_runs: list[PlaceholderRange] = []
-        cursor = 0
-        for _, length, _ in processed_images:
-            while (
-                cursor < len(rendered.token_ids)
-                and rendered.token_ids[cursor] != image_token_id
-            ):
-                cursor += 1
+            offset = offsets[cursor]
+            last = cursor + length - 1
             if (
-                rendered.token_ids[cursor : cursor + length]
-                != [image_token_id] * length
+                length <= 0
+                or last >= len(offsets)
+                or offsets[last] != offset + length - 1
             ):
                 raise ValueError(
                     "Rendered Nemotron image placeholders are not contiguous."
                 )
-            placeholder_runs.append(PlaceholderRange(offset=cursor, length=length))
+            placeholder_runs.append(PlaceholderRange(offset=offset, length=length))
             cursor += length
+        if cursor != len(offsets):
+            raise ValueError(
+                "Nemotron image content must contain one <image> placeholder per image."
+            )
+        if not process_multimodal:
+            media = [
+                MediaPlaceholder("image", run.offset, part)
+                for run, (_, part) in zip(placeholder_runs, placements)
+            ]
+            return replace(
+                rendered,
+                media=media,
+                multi_modal_data=MultiModalData(
+                    mm_placeholders={"image": placeholder_runs}
+                ),
+            )
 
         mm_data = MultiModalData(
             mm_hashes={"image": [item[2] for item in processed_images]},

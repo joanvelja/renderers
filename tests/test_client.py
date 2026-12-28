@@ -17,8 +17,10 @@ from openai import (
 
 from renderers import MalformedGenerateResponseError
 from renderers.base import (
+    MultiModalData,
     ParsedResponse,
     ParsedToolCall,
+    PlaceholderRange,
     RenderedTokens,
     ToolCallParseStatus,
 )
@@ -714,7 +716,12 @@ def test_generate_process_multimodal_false_sends_content_parts():
             process_multimodal=True,
         ):
             assert process_multimodal is False
-            return RenderedTokens(token_ids=[1, 2, 3])
+            return RenderedTokens(
+                token_ids=[1, 2, 3],
+                multi_modal_data=MultiModalData(
+                    mm_placeholders={"image": [PlaceholderRange(offset=1, length=1)]}
+                ),
+            )
 
     client = _FakeClient()
     image_url = "data:image/png;base64,aW1hZ2U="
@@ -737,12 +744,99 @@ def test_generate_process_multimodal_false_sends_content_parts():
     )
 
     body = client.calls[0]["body"]
-    assert body["content_parts"] == [{"type": "image_url", "url": image_url}]
+    assert body["content_parts"] == [
+        {
+            "type": "image_url",
+            "url": image_url,
+            "placeholder": {"offset": 1, "length": 1},
+        }
+    ]
     assert body["return_token_ids"] is True
     assert "features" not in body
     assert result["renderer_prompt_ids"] == [1, 2, 3]
     assert result["prompt_ids"] == [1, 2, 2, 3]
     assert result["mm_placeholders"] == {"image": [{"offset": 1, "length": 2}]}
+
+
+@pytest.mark.parametrize(
+    "placements",
+    [
+        None,
+        {},
+        {"image": [PlaceholderRange(1, 1)]},
+        {"image": [PlaceholderRange(1, 1), PlaceholderRange(1, 1)]},
+        {"image": [PlaceholderRange(0, 1), PlaceholderRange(3, 1)]},
+        {"image": [PlaceholderRange(0, 1), PlaceholderRange(1, 2)]},
+        {"image": [PlaceholderRange(0, 1)], "audio": [PlaceholderRange(1, 1)]},
+    ],
+)
+def test_generate_rejects_unplaced_or_misaligned_raw_media(placements):
+    renderer = _FakeRenderer()
+    renderer.supports_process_multimodal = True
+    client = _FakeClient()
+    part = {"type": "image_url", "image_url": "https://example.invalid/a.png"}
+    mm_data = (
+        MultiModalData(mm_placeholders=placements) if placements is not None else None
+    )
+    with pytest.raises(ValueError, match="placeholder|content part"):
+        asyncio.run(
+            generate(
+                client=client,
+                renderer=renderer,
+                messages=[{"role": "user", "content": [part, part]}],
+                model="test-model",
+                prompt_ids=[1, 2, 3],
+                multi_modal_data=mm_data,
+                process_multimodal=False,
+            )
+        )
+    assert not client.calls
+
+
+def test_prebuilt_raw_prompt_pairs_ranges_in_render_order():
+    class OrderedRenderer(_NoRenderRenderer):
+        supports_process_multimodal = True
+
+        def render_order(self, messages):
+            return [1, 0]
+
+    client = _FakeClient()
+    parts = [
+        {"type": "image_url", "image_url": "https://example.invalid/a.png"},
+        {"type": "audio_url", "audio_url": "https://example.invalid/b.wav"},
+    ]
+    prompt = RenderedTokens(
+        token_ids=[1, 2, 1],
+        multi_modal_data=MultiModalData(
+            mm_placeholders={
+                "image": [PlaceholderRange(2, 1)],
+                "audio": [PlaceholderRange(1, 1)],
+            }
+        ),
+    )
+    asyncio.run(
+        generate(
+            client=client,
+            renderer=OrderedRenderer(),
+            messages=[{"role": "tool", "content": [part]} for part in parts],
+            model="test-model",
+            prompt_ids=prompt.token_ids,
+            prompt_attribution=prompt,
+            process_multimodal=False,
+        )
+    )
+    assert client.calls[0]["body"]["content_parts"] == [
+        {
+            "type": "audio_url",
+            "url": parts[1]["audio_url"],
+            "placeholder": {"offset": 1, "length": 1},
+        },
+        {
+            "type": "image_url",
+            "url": parts[0]["image_url"],
+            "placeholder": {"offset": 2, "length": 1},
+        },
+    ]
 
 
 def test_content_parts_of_every_spelling():

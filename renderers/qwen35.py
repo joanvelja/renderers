@@ -142,6 +142,7 @@ class Qwen35Renderer(TokenRenderer):
         # Qwen3.6/3.8 can retain every thinking block through their template knob.
         return bool(getattr(self.config, "preserve_thinking", False))
 
+    is_multimodal = True
     supports_process_multimodal = True
     _config_cls: type = Qwen35RendererConfig
 
@@ -674,7 +675,6 @@ class Qwen35Renderer(TokenRenderer):
         # scratch correctly.
         if (
             self.config.add_vision_id
-            and process_multimodal
             and previous_multi_modal_data is None
             and self._vision_start in previous_ids
         ):
@@ -685,18 +685,14 @@ class Qwen35Renderer(TokenRenderer):
         out = TokenStream(
             self._tokenizer,
             previous_ids,
-            previous_multi_modal_data if process_multimodal else None,
+            previous_multi_modal_data,
         )
-        # Seed the ``add_vision_id`` counters from prior-turn images / videos
-        # so the bridged turn's first placeholder gets ``Picture {prev+1}``.
-        # Bridges can't recover the count from raw token ids, so callers
-        # must thread ``previous_multi_modal_data`` through to keep
-        # ``add_vision_id`` parity across turns.
-        images_before = 0
-        if process_multimodal and previous_multi_modal_data is not None:
-            images_before = len(previous_multi_modal_data.mm_items.get("image", []))
-        elif not process_multimodal:
-            images_before = previous_ids.count(self._image_pad)
+        # Number only placed images, even if a literal or sampled pad is present.
+        images_before = (
+            len(previous_multi_modal_data.mm_placeholders.get("image", []))
+            if previous_multi_modal_data is not None
+            else 0
+        )
         numbers = count(images_before + 1)
         emit_image = partial(self._emit_image, out, numbers, process_multimodal)
 

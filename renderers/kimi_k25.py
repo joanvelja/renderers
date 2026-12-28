@@ -644,6 +644,7 @@ class KimiK25Renderer(TokenRenderer):
         # Completing a tool cycle strips its earlier reasoning, even with thinking=False.
         return False
 
+    is_multimodal = True
     supports_process_multimodal = True
 
     def __init__(
@@ -973,7 +974,7 @@ class KimiK25Renderer(TokenRenderer):
         out = TokenStream(
             self._tokenizer,
             previous_ids,
-            previous_multi_modal_data if process_multimodal else None,
+            previous_multi_modal_data,
         )
         emit_image = partial(self._emit_image, out, process_multimodal)
 

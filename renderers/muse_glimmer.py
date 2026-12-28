@@ -32,7 +32,6 @@ import json
 import re
 from collections.abc import Mapping
 from datetime import datetime
-from dataclasses import replace
 from typing import Any
 
 from renderers.base import (
@@ -45,6 +44,7 @@ from renderers.base import (
     Tokenizer,
     ToolCallParseStatus,
     ToolSpec,
+    _raw_media_data,
     encode_with_offsets,
     extract_message_tool_names,
     load_json,
@@ -180,13 +180,13 @@ class _TokenStream:
     Each token is attributed to the segment holding its first character.
     """
 
-    def __init__(self, tokenizer: Tokenizer):
+    def __init__(self, tokenizer: Tokenizer, previous: list[int] | None = None):
         self._tokenizer = tokenizer
         self._content_known = True
-        self.tokens: list[int] = []
-        self.indices: list[int] = []
-        self.sampled: list[bool] = []
-        self.content: list[bool] = []
+        self.tokens: list[int] = previous if previous is not None else []
+        self.indices: list[int] = [-1] * len(self.tokens)
+        self.sampled: list[bool] = [False] * len(self.tokens)
+        self.content: list[bool] = [False] * len(self.tokens)
         self.media: list[MediaPlaceholder] = []
         self._pending: list[tuple[str, int, bool, bool]] = []
 
@@ -230,19 +230,19 @@ class _TokenStream:
             self.sampled.append(sampled)
             self.content.append(content)
 
-    def rendered(self, messages: list[Message], *, prefix: int = 0) -> RenderedTokens:
+    def rendered(
+        self, messages: list[Message], previous_media: MultiModalData | None = None
+    ) -> RenderedTokens:
         self.flush()
-        content = self.content if self._content_known else []
-        if content and prefix:
-            content = [False] * prefix + content
         return RenderedTokens(
             token_ids=self.tokens,
             message_indices=self.indices,
             sampled_mask=self.sampled,
-            is_content=content,
+            is_content=self.content if self._content_known else [],
             message_roles=[m.get("role") or "" for m in messages],
             message_tool_names=extract_message_tool_names(messages),
             media=self.media,
+            multi_modal_data=_raw_media_data(self.media, previous_media),
         )
 
 
@@ -250,6 +250,7 @@ class MuseGlimmerRenderer(TokenRenderer):
     """Deterministic message → token renderer for Muse Glimmer (ATEM)."""
 
     _config_cls = MuseGlimmerRendererConfig
+    is_multimodal = True
     supports_process_multimodal = True
 
     @property
@@ -886,7 +887,7 @@ class MuseGlimmerRenderer(TokenRenderer):
                 return None
 
         previous = list(previous_prompt_ids) + completion
-        stream = _TokenStream(self._tokenizer)
+        stream = _TokenStream(self._tokenizer, previous)
         for i, msg in enumerate(new_messages):
             role = msg.get("role")
             if role == "user":
@@ -898,13 +899,4 @@ class MuseGlimmerRenderer(TokenRenderer):
                 return None
         stream.special(self._start, -1, sampled=False, content=False)
         stream.text("assistant", -1, sampled=False, content=False)
-        ext = stream.rendered(new_messages, prefix=len(previous))
-        return RenderedTokens(
-            token_ids=previous + ext.token_ids,
-            message_indices=[-1] * len(previous) + ext.message_indices,
-            sampled_mask=[False] * (len(previous) + len(ext.token_ids)),
-            is_content=ext.is_content,
-            message_roles=ext.message_roles,
-            message_tool_names=ext.message_tool_names,
-            media=[replace(m, offset=m.offset + len(previous)) for m in ext.media],
-        )
+        return stream.rendered(new_messages, previous_multi_modal_data)

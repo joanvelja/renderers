@@ -637,7 +637,9 @@ def test_qwen4_multimodal_image_placeholder_and_expansion():
     assert unexpanded.token_ids == _expected(
         tokenizer, messages, add_generation_prompt=True
     )
-    assert unexpanded.multi_modal_data is None
+    [logical] = unexpanded.multi_modal_data.mm_placeholders["image"]
+    assert logical.length == 1
+    assert unexpanded.token_ids[logical.offset] == renderer._image_pad
 
     # Expanded (process_multimodal=True) populates multi_modal_data and expands <|image_pad|>.
     expanded = renderer.render(

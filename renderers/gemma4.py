@@ -366,6 +366,7 @@ class Gemma4Renderer(TokenRenderer):
         return False
 
     _config_cls = Gemma4RendererConfig
+    is_multimodal = True
     supports_process_multimodal = True
 
     def __init__(
@@ -427,6 +428,11 @@ class Gemma4Renderer(TokenRenderer):
             f"Special token {token!r} not found in Gemma 4 tokenizer vocabulary"
         )
         return token_id
+
+    @property
+    def raw_training_image_frame(self) -> tuple[int, int]:
+        """Training expands only the image token. The inference engine also adds the frame."""
+        return self._boi, self._eoi
 
     @property
     def mm_token_type_id_map(self) -> dict[int, int]:
@@ -1165,7 +1171,7 @@ class Gemma4Renderer(TokenRenderer):
         em = BufferedTokenStream(
             self._tokenizer,
             previous_ids,
-            previous_multi_modal_data if process_multimodal else None,
+            previous_multi_modal_data,
         )
         em.raw_media = not process_multimodal
 

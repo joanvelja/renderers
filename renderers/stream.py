@@ -14,6 +14,7 @@ from renderers.base import (
     RenderedTokens,
     Tokenizer,
     ToolSpec,
+    _raw_media_data,
     attribute_message_segments,
     attribute_text_segments,
     extract_message_tool_names,
@@ -74,7 +75,9 @@ class _Tokens:
             is_content=self.is_content if self._content_known else [],
             message_roles=[m.get("role") or "" for m in messages],
             message_tool_names=extract_message_tool_names(messages),
-            multi_modal_data=None if self._media.is_empty() else self._media,
+            multi_modal_data=_raw_media_data(
+                self._placeholders, None if self._media.is_empty() else self._media
+            ),
             media=self._placeholders,
         )
 

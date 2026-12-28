@@ -48,7 +48,11 @@ A renderer can't help if the agent framework changes earlier messages itself.
 
 ## Images and audio
 
-With `process_multimodal=False`, `render` and `bridge_to_next_turn` emit one token per image or audio clip and don't process it. `rendered.media` says which token stands for which content part. vLLM takes such a prompt together with the raw media and puts in the right number of tokens. `renderers.client.generate(..., process_multimodal=False)` sends both.
+With `process_multimodal=False`, each media part occupies one token. `rendered.media` pairs those tokens with the original content parts. On a bridge it lists only the new parts. Pass `previous_multi_modal_data=previous.multi_modal_data` to `bridge_to_next_turn` so `rendered.multi_modal_data.mm_placeholders` covers the entire prompt.
+
+`renderers.client.generate(..., process_multimodal=False)` sends the raw media and their positions to the engine. A literal or sampled token with the same ID stays text. If you supply `prompt_ids=rendered.token_ids` for a prompt with media, also supply `prompt_attribution=rendered` or `multi_modal_data=rendered.multi_modal_data`. The client rejects missing or incomplete ranges before sending the request.
+
+For supervised training, `build_training_sample(..., process_multimodal=False)` includes Gemma 4’s begin and end tokens around each image. Repeat only the token at each `sample.media` offset.
 
 ## Prefix stability
 

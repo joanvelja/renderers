@@ -361,6 +361,7 @@ class GLM5Renderer(TokenRenderer):
         new_messages: list[Message],
         *,
         tools: list[ToolSpec] | None = None,
+        previous_multi_modal_data: MultiModalData | None = None,
     ) -> RenderedTokens | None:
         if (
             not previous_prompt_ids
@@ -399,7 +400,7 @@ class GLM5Renderer(TokenRenderer):
 
         last_prev = previous_ids[-1]
 
-        out = TokenStream(self._tokenizer, previous_ids)
+        out = TokenStream(self._tokenizer, previous_ids, previous_multi_modal_data)
 
         # The opener-token of the first new_message may also serve as
         # the close of the previous assistant turn (when the model
@@ -764,6 +765,7 @@ class GLM53Renderer(GLM5Renderer):
         *,
         tools: list[ToolSpec] | None = None,
         previous_tool_call_ids: Sequence[str] | None = None,
+        previous_multi_modal_data: MultiModalData | None = None,
     ) -> RenderedTokens | None:
         """``previous_tool_call_ids`` are the IDs of the previous assistant
         message's tool calls, in order. The template puts the tool results that
@@ -802,6 +804,7 @@ class GLM53Renderer(GLM5Renderer):
             previous_completion_ids,
             [new_messages[i] for i in order],
             tools=tools,
+            previous_multi_modal_data=previous_multi_modal_data,
         )
         if bridged is None or not reordered:
             return bridged
@@ -903,6 +906,7 @@ class GLM53FlashRenderer(GLM53Renderer):
     """
 
     _config_cls = GLM53FlashRendererConfig
+    is_multimodal = True
     supports_process_multimodal = True
 
     def __init__(
@@ -1022,12 +1026,11 @@ class GLM53FlashRenderer(GLM53Renderer):
         process_multimodal: bool = True,
     ) -> RenderedTokens | None:
         self._validate_media(new_messages, process_multimodal=process_multimodal)
-        # Logical prompts carry no processed image data, so nothing from
-        # ``previous_multi_modal_data`` needs carrying forward.
         return super().bridge_to_next_turn(
             previous_prompt_ids,
             previous_completion_ids,
             new_messages,
             tools=tools,
             previous_tool_call_ids=previous_tool_call_ids,
+            previous_multi_modal_data=previous_multi_modal_data,
         )

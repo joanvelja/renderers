@@ -143,8 +143,10 @@ def test_deferred_multimodal_processing_keeps_one_logical_image_token():
     )
 
     assert rendered.token_ids.count(18) == 1
-    assert rendered.multi_modal_data is None
     [media] = rendered.media
+    assert rendered.multi_modal_data.mm_placeholders == {
+        "image": [PlaceholderRange(media.offset, 1)]
+    }
     assert rendered.token_ids[media.offset] == 18
     assert media.part["image"] is image
 
@@ -156,6 +158,29 @@ def test_raw_images_need_one_placeholder_each():
         Nemotron35Renderer(_Tokenizer()).render(
             [{"role": "user", "content": content}], process_multimodal=False
         )
+
+
+@pytest.mark.parametrize("process", [False, True])
+def test_literal_image_marker_outside_the_image_message_is_text(process):
+    Image = pytest.importorskip("PIL.Image")
+    renderer = Nemotron35Renderer(
+        _Tokenizer(), processor=SimpleNamespace(image_processor=_ImageProcessor())
+    )
+    rendered = renderer.render(
+        [
+            {"role": "user", "content": "What token?"},
+            {"role": "assistant", "content": "<image>"},
+            {
+                "role": "user",
+                "content": [{"type": "image", "image": Image.new("RGB", (2, 2))}],
+            },
+        ],
+        process_multimodal=process,
+    )
+    [actual] = rendered.multi_modal_data.mm_placeholders["image"]
+    assert rendered.token_ids.index(18) < actual.offset
+    assert rendered.message_indices[actual.offset] == 2
+    assert actual.length == (3 if process else 1)
 
 
 def test_two_images_produce_two_distinct_placeholder_ranges():

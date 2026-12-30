@@ -26,6 +26,7 @@ from typing import Any
 from renderers.reasoning import scan_reasoning, prompt_ends_in_reasoning
 
 from renderers.base import (
+    MediaTokens,
     Message,
     MultiModalData,
     ParsedResponse,
@@ -430,9 +431,8 @@ class Gemma4Renderer(TokenRenderer):
         return token_id
 
     @property
-    def raw_training_image_frame(self) -> tuple[int, int]:
-        """Training expands only the image token. The inference engine also adds the frame."""
-        return self._boi, self._eoi
+    def raw_media_tokens(self) -> dict[str, MediaTokens]:
+        return {"image": MediaTokens(self._image, (self._boi,), (self._eoi,))}
 
     @property
     def mm_token_type_id_map(self) -> dict[int, int]:

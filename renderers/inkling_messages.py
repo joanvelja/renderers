@@ -24,6 +24,7 @@ from decimal import Decimal
 from typing import Any
 
 from renderers.base import (
+    MediaTokens,
     Message,
     Tokenizer,
     ToolSpec,
@@ -52,9 +53,11 @@ _PART_KINDS = {
 
 
 class InklingMessageRenderer(TokenRenderer):
-    """Renders messages; subclasses add media, bridging and parsing."""
+    """Renders messages; subclasses add processed media, bridging and parsing."""
 
     is_prefix_stable = True
+    is_multimodal = True
+    supports_process_multimodal = True
 
     # Whether the generation prompt holds the first token of the assistant's turn.
     _prompt_opens_turn: bool
@@ -73,6 +76,8 @@ class InklingMessageRenderer(TokenRenderer):
         self._xml = self._token_id("<|content_xml|>")
         self._tool_json = self._token_id("<|content_invoke_tool_json|>")
         self._tool_text = self._token_id("<|content_invoke_tool_text|>")
+        self._content_image = self._token_id("<|content_image|>")
+        self._image_pad = self._token_id("<|unused_200054|>")
         self._end_message = self._token_id("<|end_message|>")
         self._end_sampling = self._token_id("<|content_model_end_sampling|>")
         self._text_kinds = {
@@ -81,6 +86,19 @@ class InklingMessageRenderer(TokenRenderer):
             "tool_json": self._tool_json,
             "tool_declaration": self._xml,
         }
+
+    @property
+    def mm_token_type_id_map(self) -> dict[int, int]:
+        """The tokens of an image. With ``process_multimodal=False`` only the
+        first one is in the prompt, and vLLM counts it to the image as well.
+
+        Audio is missing because the map knows only images and videos.
+        """
+        return {self._content_image: 1, self._image_pad: 1}
+
+    @property
+    def raw_media_tokens(self) -> dict[str, MediaTokens]:
+        return {"image": MediaTokens(self._image_pad, before=(self._content_image,))}
 
     def _encode(self, text: str) -> list[int]:
         if not text:
@@ -145,15 +163,21 @@ class InklingMessageRenderer(TokenRenderer):
             )
             out.text(body, index, is_sampled=sampled, is_content=index >= 0)
         else:
-            self._add_media(out, kind, body, index, sampled=sampled)
+            self._add_media(out, role, kind, body, index)
         out.special(self._end_message, index, is_sampled=sampled, is_content=sampled)
 
     def _add_media(
-        self, out: TokenStream, kind: str, part: Any, index: int, *, sampled: bool
+        self, out: TokenStream, role: str, kind: str, part: Any, index: int
     ) -> None:
-        raise ValueError(
-            f"{type(self).__name__} is text-only and does not support {kind} content"
-        )
+        """Add the body of a media block, with its content marker."""
+        raise NotImplementedError
+
+    def _add_raw_media(
+        self, out: TokenStream, role: str, kind: str, part: Any, index: int, marker: int
+    ) -> None:
+        # vLLM looks for the marker and adds the placeholders after it.
+        out.special(marker, index, is_sampled=role == "assistant", is_content=True)
+        out.add_placeholder(kind, part)
 
 
 def _message_blocks(

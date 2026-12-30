@@ -52,7 +52,7 @@ With `process_multimodal=False`, each media part occupies one token. `rendered.m
 
 `renderers.client.generate(..., process_multimodal=False)` sends the raw media and their positions to the engine. A literal or sampled token with the same ID stays text. If you supply `prompt_ids=rendered.token_ids` for a prompt with media, also supply `prompt_attribution=rendered` or `multi_modal_data=rendered.multi_modal_data`. The client rejects missing or incomplete ranges before sending the request.
 
-For supervised training, `build_training_sample(..., process_multimodal=False)` includes Gemma 4’s begin and end tokens around each image. Repeat only the token at each `sample.media` offset.
+For supervised training, `build_training_sample(..., process_multimodal=False)` also contains the tokens that the engine adds around the repeated ones, such as Gemma 4’s begin and end tokens or Inkling’s content marker. Repeat only the token at each `sample.media` offset. A [custom renderer](custom-renderers.md) declares these tokens in `raw_media_tokens`.
 
 ## Prefix stability
 

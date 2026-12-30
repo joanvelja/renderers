@@ -5,14 +5,18 @@ Inkling, there is no generation prompt: the model samples its whole turn,
 starting with ``<|message_model|>``, and ends it with
 ``<|content_model_end_sampling|>``.
 
-Images are not supported; the renderer rejects them.
+Images are rendered only with ``process_multimodal=False``: one
+``<|content_image|>`` stands for each, and the inference engine adds a
+``<|unused_200054|>`` per 40x40 patch after it.
 """
 
 from __future__ import annotations
 
+from typing import Any
 
 from renderers.base import (
     Message,
+    MultiModalData,
     ParsedResponse,
     ParsedToolCall,
     RenderedTokens,
@@ -30,7 +34,7 @@ from renderers.stream import TokenStream
 
 
 class Inkling2Renderer(InklingMessageRenderer):
-    """Deterministic message → token renderer for Inkling 2 (text only)."""
+    """Deterministic message → token renderer for Inkling 2."""
 
     _prompt_opens_turn = False
 
@@ -66,10 +70,28 @@ class Inkling2Renderer(InklingMessageRenderer):
         *,
         tools: list[ToolSpec] | None = None,
         add_generation_prompt: bool = False,  # noqa: ARG002 — the template has none
+        process_multimodal: bool = True,
     ) -> RenderedTokens:
         out = TokenStream(self._tokenizer, encode=self._encode)
+        out.raw_media = not process_multimodal
         self._add_conversation(out, messages, tools)
         return out.rendered(messages)
+
+    def _add_media(
+        self, out: TokenStream, role: str, kind: str, part: Any, index: int
+    ) -> None:
+        if kind != "image":
+            raise NotImplementedError(f"Inkling2Renderer does not support {kind} parts")
+        if role not in ("user", "tool"):
+            raise ValueError(
+                f"Inkling2Renderer does not support images in {role!r} messages"
+            )
+        if not out.raw_media:
+            raise NotImplementedError(
+                "Inkling2Renderer renders images only with "
+                "process_multimodal=False (one placeholder per image)"
+            )
+        self._add_raw_media(out, role, kind, part, index, self._content_image)
 
     # ── Bridge ───────────────────────────────────────────────────────
 
@@ -80,6 +102,8 @@ class Inkling2Renderer(InklingMessageRenderer):
         new_messages: list[Message],
         *,
         tools: list[ToolSpec] | None = None,  # noqa: ARG002 — declared in the previous prompt
+        previous_multi_modal_data: MultiModalData | None = None,
+        process_multimodal: bool = True,
     ) -> RenderedTokens | None:
         """Append user and tool messages after a sampling stop or closed tool call.
 
@@ -110,8 +134,10 @@ class Inkling2Renderer(InklingMessageRenderer):
         out = TokenStream(
             self._tokenizer,
             [*previous_prompt_ids, *previous_completion_ids],
+            previous_multi_modal_data,
             encode=self._encode,
         )
+        out.raw_media = not process_multimodal
         for index, message in enumerate(new_messages):
             self._add_message(out, message, index, None)
         return out.rendered(new_messages)

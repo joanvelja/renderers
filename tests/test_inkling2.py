@@ -310,15 +310,16 @@ def test_malformed_tool_call_status(tokenizer, header, payload, closed, status):
     assert call.token_span == (0, len(ids))
 
 
-@pytest.mark.parametrize("method", ["render", "render_ids"])
-def test_text_renderer_rejects_images(tokenizer, method):
+@pytest.mark.parametrize("role", ["system", "assistant"])
+def test_images_only_in_user_and_tool_messages(tokenizer, role):
     renderer = create_renderer(tokenizer)
-    with pytest.raises(ValueError, match="text-only.*image"):
-        getattr(renderer, method)(
-            [
-                {
-                    "role": "user",
-                    "content": [{"type": "image_url", "image_url": {"url": "unused"}}],
-                }
-            ]
-        )
+    image = {"type": "image_url", "image_url": {"url": "unused"}}
+    with pytest.raises(ValueError, match=role):
+        renderer.render([{"role": role, "content": [image]}], process_multimodal=False)
+
+
+def test_images_are_not_processed(tokenizer):
+    renderer = create_renderer(tokenizer)
+    image = {"type": "image_url", "image_url": {"url": "unused"}}
+    with pytest.raises(NotImplementedError, match="process_multimodal=False"):
+        renderer.render([{"role": "user", "content": [image]}])

@@ -241,6 +241,19 @@ class MultiModalData:
 
 
 @dataclass(frozen=True)
+class MediaTokens:
+    """The tokens an inference engine puts in place of a raw media part.
+
+    ``before`` and ``after`` occur once. ``repeated`` occurs once per
+    feature vector of the encoder.
+    """
+
+    repeated: int
+    before: tuple[int, ...] = ()
+    after: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
 class MediaPlaceholder:
     """An image, audio clip or video in a render with ``process_multimodal=False``.
 
@@ -1837,10 +1850,12 @@ def build_training_sample(
     follows the final message's selection. Token ids are unaffected.
     ``None`` preserves the existing mask.
 
-    With ``process_multimodal=False``, images aren't processed: each one is a
-    single token, listed in ``media``, that the caller has to expand. Training
-    includes model-specific image delimiters such as Gemma 4's begin and end
-    tokens. Inference leaves those to the engine.
+    With ``process_multimodal=False``, images aren't processed: ``media`` lists
+    the one token of each that the caller has to repeat. The tokens that an
+    inference engine adds around those are part of the sample. A renderer
+    declares them in ``raw_media_tokens``, a mapping from the kind of media to
+    :class:`MediaTokens`. Without an entry, the token of the raw render is the
+    repeated one and nothing surrounds it.
     """
     if message_loss_mask is not None:
         if len(message_loss_mask) != len(messages):
@@ -1936,12 +1951,8 @@ def build_training_sample(
             )
 
     if raw_media:
-        # A training caller repeats each image token. Some engines also
-        # insert delimiters around it, which training must supply itself.
-        frame = getattr(renderer, "raw_training_image_frame", None)
-        if frame is not None and rendered.media:
-            return _frame_training_images(rendered, token_ids, loss_mask, frame)
-        return RenderedTrainingSample(token_ids, loss_mask, media=rendered.media)
+        media_tokens = getattr(renderer, "raw_media_tokens", {})
+        return _expand_raw_media(rendered, token_ids, loss_mask, media_tokens)
 
     mm = rendered.multi_modal_data
     if mm is not None and mm.is_empty():
@@ -1960,35 +1971,33 @@ def build_training_sample(
     )
 
 
-def _frame_training_images(
+def _expand_raw_media(
     rendered: RenderedTokens,
     token_ids: list[int],
     loss_mask: list[bool],
-    frame: tuple[int, int],
+    media_tokens: Mapping[str, MediaTokens],
 ) -> RenderedTrainingSample:
-    """Frame only placed images. Preserve text that happens to use their token ID."""
+    """Write out the tokens of each media part, with one repeated token.
+
+    Goes by the recorded positions: text can contain the same token IDs.
+    """
     ids: list[int] = []
     mask: list[bool] = []
     media: list[MediaPlaceholder] = []
     start = 0
     for part in rendered.media:
         offset = part.offset
-        ids.extend(token_ids[start:offset])
-        mask.extend(loss_mask[start:offset])
-        if part.kind == "image":
-            # User/tool body supervision excludes the template delimiters.
-            train_frame = rendered.sampled_mask[offset] and loss_mask[offset]
-            ids.append(frame[0])
-            mask.append(train_frame)
+        tokens = media_tokens.get(part.kind) or MediaTokens(token_ids[offset])
+        # User/tool body supervision excludes the tokens around the media.
+        train_around = rendered.sampled_mask[offset] and loss_mask[offset]
+        ids += [*token_ids[start:offset], *tokens.before]
+        mask += [*loss_mask[start:offset], *[train_around] * len(tokens.before)]
         media.append(MediaPlaceholder(part.kind, len(ids), part.part))
-        ids.append(token_ids[offset])
-        mask.append(loss_mask[offset])
-        if part.kind == "image":
-            ids.append(frame[1])
-            mask.append(train_frame)
+        ids += [tokens.repeated, *tokens.after]
+        mask += [loss_mask[offset], *[train_around] * len(tokens.after)]
         start = offset + 1
-    ids.extend(token_ids[start:])
-    mask.extend(loss_mask[start:])
+    ids += token_ids[start:]
+    mask += loss_mask[start:]
     return RenderedTrainingSample(ids, mask, media=media)
 
 

@@ -26,7 +26,11 @@ PROCESSED = [
     "google/gemma-4-26B-A4B-it",
     "thinkingmachines/Inkling",
 ]
-RAW_ONLY = ["zai-org/GLM-5.3-Flash-BF16", "meta-models/Muse-Glimmer-30B"]
+RAW_ONLY = [
+    "zai-org/GLM-5.3-Flash-BF16",
+    "meta-models/Muse-Glimmer-30B",
+    "thinkingmachines/Inkling-2-Mini",
+]
 TOOL_IMAGES = [
     m
     for m in PROCESSED + RAW_ONLY
@@ -34,6 +38,12 @@ TOOL_IMAGES = [
 ]
 # Tokens that the engine adds before and after the placeholders of an image.
 FRAME = {"google/gemma-4-26B-A4B-it": (1, 1), "thinkingmachines/Inkling": (1, 0)}
+
+# Text that spells the token of an image in the raw render.
+LITERAL = {
+    "google/gemma-4-26B-A4B-it": "<|image|>",
+    "thinkingmachines/Inkling": "<|content_image|>",
+}
 
 
 class _NoProcessor:
@@ -141,7 +151,7 @@ def test_matches_the_official_template(model):
         messages, tokenize=False, add_generation_prompt=True
     )
     expected = tokenizer.encode(text, add_special_tokens=False)
-    if model == "thinkingmachines/Inkling":
+    if model.startswith("thinkingmachines/"):
         # vLLM adds all placeholders after the marker. The template has one.
         pad = tokenizer.convert_tokens_to_ids("<|unused_200054|>")
         expected = [t for t in expected if t != pad]
@@ -252,15 +262,20 @@ def test_inkling_audio():
     assert tokens == ["<|content_audio_input|>", "<|audio_end|>", "<|end_message|>"]
 
 
-def test_gemma_training_frames_only_placed_images():
+@pytest.mark.parametrize("model", FRAME)
+def test_training_adds_the_tokens_around_placed_images(model):
     Image = pytest.importorskip("PIL.Image")
-    model = "google/gemma-4-26B-A4B-it"
+    before, after = FRAME[model]
     first = _image(model, Image.new("RGB", (224, 224)))
     second = _image(model, Image.new("RGB", (448, 224)))
     messages = [
         {
             "role": "user",
-            "content": [{"type": "text", "text": "literal <|image|>"}, first, second],
+            "content": [
+                {"type": "text", "text": f"literal {LITERAL[model]}"},
+                first,
+                second,
+            ],
         },
         {"role": "assistant", "content": "Two."},
     ]
@@ -270,9 +285,9 @@ def test_gemma_training_frames_only_placed_images():
         renderer, messages, process_multimodal=False, content_sft_roles={"user"}
     )
     assert [m.offset for m in train.media] == [
-        m.offset + 2 * i + 1 for i, m in enumerate(raw.media)
+        m.offset + (before + after) * i + before for i, m in enumerate(raw.media)
     ]
-    assert len(train.token_ids) == len(raw.token_ids) + 4
+    assert len(train.token_ids) == len(raw.token_ids) + (before + after) * 2
     processed = build_training_sample(
         _renderer(model, raw=False), messages, content_sft_roles={"user"}
     )
@@ -284,6 +299,24 @@ def test_gemma_training_frames_only_placed_images():
         assert train.loss_mask[m.offset - 1 : m.offset + 2] == [False, True, False]
     assert np.repeat(train.token_ids, repeats).tolist() == processed.token_ids
     assert np.repeat(train.loss_mask, repeats).tolist() == processed.loss_mask
+
+
+def test_inkling2_training_sample_matches_the_template():
+    """The template has the marker and one placeholder, which training repeats."""
+    model = "thinkingmachines/Inkling-2-Mini"
+    image = _image(model, "https://example.invalid/a.png")
+    messages = _chat(image, image) + [{"role": "assistant", "content": "Two."}]
+    sample = build_training_sample(
+        _renderer(model), messages, process_multimodal=False, content_sft_roles={"user"}
+    )
+    tokenizer = load_test_tokenizer(model)
+    text = tokenizer.apply_chat_template(messages, tokenize=False)
+    assert sample.token_ids == tokenizer.encode(text, add_special_tokens=False)
+    pad = tokenizer.convert_tokens_to_ids("<|unused_200054|>")
+    offsets = [i for i, t in enumerate(sample.token_ids) if t == pad]
+    assert [m.offset for m in sample.media] == offsets and len(offsets) == 3
+    for i in offsets:
+        assert sample.loss_mask[i - 1 : i + 2] == [False, True, False]
 
 
 def test_training_sample_lists_unprocessed_images():

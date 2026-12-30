@@ -25,6 +25,7 @@ import numpy as np
 from renderers.reasoning import prompt_ends_in_reasoning
 
 from renderers.base import (
+    MediaTokens,
     Message,
     MultiModalData,
     ParsedResponse,
@@ -90,8 +91,6 @@ class InklingRenderer(InklingMessageRenderer):
     """
 
     _prompt_opens_turn = True
-    is_multimodal = True
-    supports_process_multimodal = True
 
     def __init__(
         self,
@@ -115,11 +114,9 @@ class InklingRenderer(InklingMessageRenderer):
             self.config, "all"
         )
 
-        self._content_image = self._token_id("<|content_image|>")
         self._content_audio_input = self._token_id("<|content_audio_input|>")
         self._audio_end = self._token_id("<|audio_end|>")
-        # Media soft-token placeholders (expanded per patch / mel frame).
-        self._image_pad = self._token_id("<|unused_200054|>")
+        # One per mel frame.
         self._audio_pad = self._token_id("<|unused_200053|>")
         # eos: the model closes its turn with <|content_model_end_sampling|>.
         self._endoftext = self._try_token_id("<|endoftext|>")
@@ -129,13 +126,10 @@ class InklingRenderer(InklingMessageRenderer):
         self._audio_cache: dict[str, dict[str, Any]] = {}
 
     @property
-    def mm_token_type_id_map(self) -> dict[int, int]:
-        """The tokens of an image. With ``process_multimodal=False`` only the
-        first one is in the prompt, and vLLM counts it to the image as well.
-
-        Audio is missing because the map knows only images and videos.
-        """
-        return {self._content_image: 1, self._image_pad: 1}
+    def raw_media_tokens(self) -> dict[str, MediaTokens]:
+        # The end token of a clip is in the raw render already.
+        audio = MediaTokens(self._audio_pad, before=(self._content_audio_input,))
+        return {**super().raw_media_tokens, "audio": audio}
 
     # ------------------------------------------------------------------
     # Token / processor helpers
@@ -262,14 +256,13 @@ class InklingRenderer(InklingMessageRenderer):
         return stop
 
     def _add_media(
-        self, out: TokenStream, kind: str, part: Any, index: int, *, sampled: bool
+        self, out: TokenStream, role: str, kind: str, part: Any, index: int
     ) -> None:
+        sampled = role == "assistant"
         if out.raw_media and kind in ("image", "audio"):
-            # vLLM looks for the marker and adds the placeholders after it.
             image = kind == "image"
             marker = self._content_image if image else self._content_audio_input
-            out.special(marker, index, is_sampled=sampled, is_content=True)
-            out.add_placeholder(kind, part)
+            self._add_raw_media(out, role, kind, part, index, marker)
             if not image:
                 out.special(
                     self._audio_end, index, is_sampled=sampled, is_content=sampled

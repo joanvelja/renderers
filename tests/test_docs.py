@@ -25,8 +25,8 @@ def test_readme_lists_every_renderer():
     assert set().union(*(_code(row[2]) for row in rows)) == _NAMES
 
     with_media = set().union(*(_code(row[2]) for row in rows if row[3].strip(" |")))
-    # These two leave the images to the inference engine.
-    assert with_media - {"glm-5.3-flash", "muse-glimmer"} == {
+    # These leave the images to the inference engine.
+    assert with_media - {"glm-5.3-flash", "muse-glimmer", "inkling-2"} == {
         MODEL_RENDERER_MAP[model] for model in MULTIMODAL_MODELS
     }
 

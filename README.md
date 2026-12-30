@@ -153,7 +153,7 @@ renderer = create_renderer(tokenizer, chat_template_kwargs={"clear_thinking": Fa
 | <img src="docs/images/logos/poolside.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;Poolside | Laguna XS.2, M.1, XS-2.1, S-2.1 | `laguna-xs.2`, `laguna-m.1`, `laguna-xs-2.1`, `laguna-s-2.1` | |
 | <img src="docs/images/logos/tencent.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;Tencent | Hy3 | `hy3` | |
 | <img src="docs/images/logos/tml.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;TML | Inkling, Inkling Small | `inkling` | images, audio |
-| | Inkling 2 Small, Mini | `inkling-2` | |
+| | Inkling 2 Small, Mini | `inkling-2` | images\* |
 | <img src="docs/images/logos/prime-intellect.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;Prime&nbsp;Intellect | INTELLECT-4 | `intellect-4` | |
 | | INTELLECT-3, 3.1 | `intellect-3` | |
 | | Qwen3 0.6B, 1.7B\*\* | `prime-qwen3` | |

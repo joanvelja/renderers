@@ -650,7 +650,7 @@ class InklingRendererConfig(BaseRendererConfig):
 
 
 class Inkling2RendererConfig(BaseRendererConfig):
-    """Renderer config for Thinking Machines Inkling 2 (text only)."""
+    """Renderer config for Thinking Machines Inkling 2."""
 
     name: Literal["inkling-2"] = "inkling-2"
     _template_fields = frozenset({"reasoning_effort"})

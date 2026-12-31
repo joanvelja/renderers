@@ -6,9 +6,9 @@ that encoder while adapting it to the renderer protocol:
 
 * ``enable_thinking=False`` selects the reference encoder's ``chat`` mode;
   ``True`` selects ``thinking`` mode.
-* tools are accepted through :meth:`render` and injected on the first
-  developer message, otherwise the first system message (the two locations
-  supported by the reference encoder).
+* tools are accepted through :meth:`render` and written after the first system
+  message, like vLLM does. Also like vLLM, and unlike the encoder, a system
+  message can come right before an answer.
 * OpenAI ``tool`` messages are merged into a DeepSeek user turn as
   ``<tool_result>`` blocks and parallel results are sorted by call order.
 * DSML tool calls are parsed back to :class:`ParsedToolCall` records.
@@ -31,14 +31,13 @@ from renderers.base import (
     ToolSpec,
     encode_with_offsets,
     extract_message_tool_names,
-    load_json,
     message_reasoning,
-    reject_assistant_in_extension,
     resolve_thinking_retention,
     should_rerender_for_thinking_retention,
     trim_to_turn_close,
+    name_and_arguments,
 )
-from renderers.configs import DeepSeekV4RendererConfig
+from renderers.configs import DeepSeekV4RendererConfig, ResolvedThinkingRetention
 from renderers.parsing import parse_deepseek_v4
 from renderers.reasoning import prompt_ends_in_reasoning
 from renderers.tagged import DEEPSEEK_V4_GRAMMAR
@@ -141,56 +140,10 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def _text_content(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, str):
-        return value
-    if not isinstance(value, list):
-        return str(value)
-
-    parts: list[str] = []
-    for part in value:
-        if not isinstance(part, Mapping):
-            continue
-        part_type = part.get("type")
-        if part_type == "text":
-            parts.append(str(part.get("text", "")))
-        elif part_type == "thinking":
-            # Structured thinking belongs in ``reasoning_content``.  Ignore it
-            # in visible content rather than leaking it into the answer.
-            continue
-        else:
-            parts.append(f"[Unsupported {part_type}]")
-    return "\n\n".join(parts)
-
-
-def _tool_result_content(value: Any) -> str:
-    if not isinstance(value, list):
-        return "" if value is None else str(value)
-    parts: list[str] = []
-    for part in value:
-        if isinstance(part, Mapping) and part.get("type") == "text":
-            parts.append(str(part.get("text", "")))
-        elif isinstance(part, Mapping):
-            parts.append(f"[Unsupported {part.get('type')}]")
-        else:
-            parts.append(f"[Unsupported {type(part).__name__}]")
-    return "\n\n".join(parts)
-
-
-def _reasoning_content(message: Mapping[str, Any]) -> str:
-    reasoning = message_reasoning(message)
-    if reasoning is not None:
-        return str(reasoning)
-    content = message.get("content")
+def _text_content(content: Any) -> str:
     if isinstance(content, list):
-        return "".join(
-            str(part.get("thinking", ""))
-            for part in content
-            if isinstance(part, Mapping) and part.get("type") == "thinking"
-        )
-    return ""
+        return "\n\n".join(part["text"] for part in content)
+    return str(content)
 
 
 def _tool_function(tool: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -217,7 +170,7 @@ def _prepare_messages(messages: list[Message]) -> list[_LogicalMessage]:
         if role == "tool":
             block = _ContentBlock(
                 kind="tool_result",
-                content=_tool_result_content(message.get("content")),
+                content=_text_content(message["content"]),
                 message_index=index,
                 tool_call_id=str(message.get("tool_call_id") or ""),
             )
@@ -236,7 +189,7 @@ def _prepare_messages(messages: list[Message]) -> list[_LogicalMessage]:
         if role == "user":
             block = _ContentBlock(
                 kind="text",
-                content=_text_content(message.get("content")),
+                content=_text_content(message["content"]),
                 message_index=index,
             )
             if merged and merged[-1].role == "user" and merged[-1].task is None:
@@ -257,13 +210,13 @@ def _prepare_messages(messages: list[Message]) -> list[_LogicalMessage]:
         logical = _LogicalMessage(
             role=role,
             message_index=index,
-            content=_text_content(message.get("content")),
+            content=_text_content(message["content"]),
             task=message.get("task"),
             wo_eos=bool(message.get("wo_eos", False)),
             response_format=message.get("response_format"),
         )
         if role == "assistant":
-            logical.reasoning_content = _reasoning_content(message)
+            logical.reasoning_content = str(message_reasoning(message) or "")
             logical.tool_calls = list(message.get("tool_calls") or [])
         merged.append(logical)
 
@@ -326,7 +279,7 @@ class DeepSeekV4Renderer(TokenRenderer):
         """See :func:`renderers.render_order`."""
         return [
             index
-            for logical in _prepare_messages(messages)
+            for logical in _prepare_messages(self._as_vllm_does(messages))
             for index in (
                 [block.message_index for block in logical.blocks]
                 or [logical.message_index]
@@ -348,15 +301,7 @@ class DeepSeekV4Renderer(TokenRenderer):
     ):
         self._tokenizer = tokenizer
         self.config = config or DeepSeekV4RendererConfig()
-        implied_retention = (
-            "tool_cycle"
-            if self.config.enable_thinking and self.config.drop_thinking
-            else "all"
-        )
-        self.effective_thinking_retention = resolve_thinking_retention(
-            self.config,
-            implied_retention,
-        )
+        self.effective_thinking_retention = self._thinking_retention_for(None)
 
         self._bos = self._special_id(_BOS)
         self._eos = self._special_id(_EOS)
@@ -386,28 +331,21 @@ class DeepSeekV4Renderer(TokenRenderer):
             return ""
         return _REASONING_EFFORT_PROMPTS[self.config.reasoning_effort]
 
+    _answers_system_messages = True
+    """Whether the assistant's turn can start right after a system message."""
+
     def _is_turn_start(self, message: _LogicalMessage) -> bool:
         """Whether ``message`` opens a turn, bounding dropped historical reasoning."""
         return message.role in _QUERY_ROLES
 
     def _tool_target(self, messages: list[_LogicalMessage]) -> int | None:
         """Index of the message carrying the tools block; ``None`` adds a leading one."""
-        for role in ("developer", "system"):
-            for index, message in enumerate(messages):
-                if message.role == role:
-                    return index
-        return None
+        systems = (i for i, message in enumerate(messages) if message.role == "system")
+        return next(systems, None)
 
     @staticmethod
-    def _tool_call_arguments(raw_arguments: Any) -> Any:
-        if isinstance(raw_arguments, str):
-            try:
-                return load_json(raw_arguments)
-            except (ValueError, TypeError):
-                return {"arguments": raw_arguments}
-        if isinstance(raw_arguments, Mapping):
-            return dict(raw_arguments)
-        return {"arguments": raw_arguments}
+    def _name_and_arguments(tool_call: Mapping[str, Any]) -> tuple[str, dict]:
+        return name_and_arguments(tool_call)
 
     def _render_tools(self, tools: list[ToolSpec]) -> str:
         schemas = [_json(dict(_tool_function(tool))) for tool in tools]
@@ -421,9 +359,7 @@ class DeepSeekV4Renderer(TokenRenderer):
         )
 
     def _render_tool_call(self, tool_call: Mapping[str, Any]) -> str:
-        function = _tool_call_function(tool_call)
-        name = function.get("name")
-        arguments = self._tool_call_arguments(function.get("arguments", {}))
+        name, arguments = self._name_and_arguments(tool_call)
 
         params: list[str] = []
         for key, value in arguments.items():
@@ -440,7 +376,17 @@ class DeepSeekV4Renderer(TokenRenderer):
             f"</{self._invoke_tag}>"
         )
 
-    def render(
+    def _drops_thinking(self, tools: list[ToolSpec] | None) -> bool:
+        """Whether reasoning before the last query is left out: never with tools."""
+        return self.config.enable_thinking and self.config.drop_thinking and not tools
+
+    def _thinking_retention_for(
+        self, tools: list[ToolSpec] | None
+    ) -> ResolvedThinkingRetention:
+        implied = "tool_cycle" if self._drops_thinking(tools) else "all"
+        return resolve_thinking_retention(self.config, implied)
+
+    def _render_messages(
         self,
         messages: list[Message],
         *,
@@ -450,6 +396,7 @@ class DeepSeekV4Renderer(TokenRenderer):
         return self._render(
             messages,
             tools=tools,
+            drop_thinking=self._drops_thinking(tools),
             add_generation_prompt=add_generation_prompt,
             add_bos=True,
             add_preamble=True,
@@ -460,19 +407,16 @@ class DeepSeekV4Renderer(TokenRenderer):
         messages: list[Message],
         *,
         tools: list[ToolSpec] | None,
+        drop_thinking: bool,
         add_generation_prompt: bool,
         add_bos: bool,
         add_preamble: bool,
     ) -> RenderedTokens:
-        if not messages:
-            raise ValueError("No messages provided.")
-
         logical_messages = _prepare_messages(messages)
         if not logical_messages:
             raise ValueError("No renderable messages provided.")
 
-        effective_drop_thinking = self.config.drop_thinking and not tools
-        if self.config.enable_thinking and effective_drop_thinking:
+        if drop_thinking:
             last_query = max(
                 (
                     index
@@ -483,8 +427,8 @@ class DeepSeekV4Renderer(TokenRenderer):
             )
             # The reference encoder removes internal developer/search-agent
             # messages before the latest query when historical thinking is
-            # dropped.  Public tool flows retain them because tools force
-            # ``effective_drop_thinking=False``.
+            # dropped.  Public tool flows retain them because with tools
+            # nothing is dropped.
             logical_messages = [
                 message
                 for index, message in enumerate(logical_messages)
@@ -676,7 +620,7 @@ class DeepSeekV4Renderer(TokenRenderer):
                 keep_reasoning = (
                     self.config.enable_thinking
                     and not previous_has_task
-                    and (not effective_drop_thinking or index > last_query_index)
+                    and (not drop_thinking or index > last_query_index)
                 )
                 if keep_reasoning:
                     emit_text(
@@ -771,11 +715,16 @@ class DeepSeekV4Renderer(TokenRenderer):
                 emit_special(self._task_ids[task], transition_msg_idx)
                 continue
 
-            if role not in _QUERY_ROLES:
+            answers_system = (
+                role == "system"
+                and self._answers_system_messages
+                and next_role != "latest_reminder"
+            )
+            if role not in _QUERY_ROLES and not answers_system:
                 continue
             emit_special(self._assistant, transition_msg_idx)
             open_thinking = self.config.enable_thinking and (
-                not effective_drop_thinking or index >= last_query_index
+                not drop_thinking or index >= last_query_index
             )
             emit_special(
                 self._think_start if open_thinking else self._think_end,
@@ -824,26 +773,19 @@ class DeepSeekV4Renderer(TokenRenderer):
     def get_stop_token_ids(self) -> list[int]:
         return [self._eos]
 
-    def bridge_to_next_turn(
+    def _bridge(
         self,
         previous_prompt_ids: list[int],
         previous_completion_ids: list[int],
         new_messages: list[Message],
         *,
-        tools: list[ToolSpec] | None = None,  # noqa: ARG002
+        tools: list[ToolSpec] | None = None,
         previous_tool_call_ids: Sequence[str] | None = None,
     ) -> RenderedTokens | None:
         """``previous_tool_call_ids`` are the IDs of the previous assistant message's
         tool calls, in order. A full render sorts parallel tool results by them, and the
         IDs cannot be recovered from the sampled tokens, so without them several results
         in a row are declined."""
-        if (
-            not previous_prompt_ids
-            or not new_messages
-            or reject_assistant_in_extension(new_messages)
-        ):
-            return None
-
         boundary = self.parse_response(
             previous_completion_ids, prompt_ids=previous_prompt_ids, tools=tools
         )
@@ -853,7 +795,7 @@ class DeepSeekV4Renderer(TokenRenderer):
             previous_completion_ids = [*previous_completion_ids, self._think_end]
 
         if should_rerender_for_thinking_retention(
-            self.effective_thinking_retention,
+            self._thinking_retention_for(tools),
             new_messages,
             is_user_query=_is_query_message,
         ):
@@ -878,6 +820,7 @@ class DeepSeekV4Renderer(TokenRenderer):
             extension = self._render(
                 [new_messages[i] for i in order],
                 tools=None,
+                drop_thinking=self._drops_thinking(tools),
                 add_generation_prompt=True,
                 add_bos=False,
                 add_preamble=False,

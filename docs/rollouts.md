@@ -48,11 +48,9 @@ A renderer can't help if the agent framework changes earlier messages itself.
 
 ## Images and audio
 
-With `process_multimodal=False`, each media part occupies one token. `rendered.media` pairs those tokens with the original content parts. On a bridge it lists only the new parts. Pass `previous_multi_modal_data=previous.multi_modal_data` to `bridge_to_next_turn` so `rendered.multi_modal_data.mm_placeholders` covers the entire prompt.
+`render` and `bridge_to_next_turn` emit one token per image or audio clip and don't process it. `rendered.media` says which token stands for which content part. vLLM takes such a prompt together with the raw media and puts in the right number of tokens. verifiers' `TrainClient` sends both.
 
-`renderers.client.generate(..., process_multimodal=False)` sends the raw media and their positions to the engine. A literal or sampled token with the same ID stays text. If you supply `prompt_ids=rendered.token_ids` for a prompt with media, also supply `prompt_attribution=rendered` or `multi_modal_data=rendered.multi_modal_data`. The client rejects missing or incomplete ranges before sending the request.
-
-For supervised training, `build_training_sample(..., process_multimodal=False)` also contains the tokens that the engine adds around the repeated ones, such as Gemma 4’s begin and end tokens or Inkling’s content marker. Repeat only the token at each `sample.media` offset. A [custom renderer](custom-renderers.md) declares these tokens in `raw_media_tokens`.
+For training, `build_training_sample` also writes the tokens that vLLM adds around an image, such as Gemma 4’s begin and end tokens. The trainer has to process each part in `sample.media` and repeat the token there as often as the model needs. A [custom renderer](custom-renderers.md) names these tokens in `media_tokens`.
 
 ## Prefix stability
 
@@ -60,8 +58,4 @@ For supervised training, `build_training_sample(..., process_multimodal=False)` 
 
 Most templates that remove earlier reasoning are not prefix-stable. For SFT, this means that one render of a whole conversation leaves out reasoning the model would have seen.
 
-`tests/audit_prefix_stability.py` checks the declared values. It isn't part of the normal test run:
-
-```bash
-uv run pytest tests/audit_prefix_stability.py
-```
+`test_prefix_stability` in `tests/test_every_model.py` checks this for every model and option.

@@ -16,12 +16,11 @@ from renderers.base import (
     ToolSpec,
     attribute_text_segments,
     extract_message_tool_names,
-    load_json,
     message_reasoning,
-    reject_assistant_in_extension,
     resolve_thinking_retention,
     should_rerender_for_thinking_retention,
     trim_to_turn_close,
+    name_and_arguments,
 )
 from renderers.configs import Intellect3RendererConfig, PrimeQwen3RendererConfig
 from renderers.parsing import parse_qwen35
@@ -199,6 +198,8 @@ class _TokenBuilder:
 class PrimeQwen3Renderer(TokenRenderer):
     """Renderer for PrimeIntellect/Qwen3-0.6B and Qwen3-1.7B."""
 
+    content_format = "string"
+
     _default_tool_system = _DEFAULT_TOOL_SYSTEM
     _prompt_opens_think = False
 
@@ -229,25 +230,13 @@ class PrimeQwen3Renderer(TokenRenderer):
         self._tool_response = self._token_id("<tool_response>")
         self._tool_response_end = self._token_id("</tool_response>")
 
-    @staticmethod
-    def _content(message: Message) -> str:
-        content = message.get("content")
-        if content is None:
-            return ""
-        if not isinstance(content, str):
-            raise TypeError("PrimeQwen3Renderer only supports string message content.")
-        return content
-
-    def render(
+    def _render_messages(
         self,
         messages: list[Message],
         *,
         tools: list[ToolSpec] | None = None,
         add_generation_prompt: bool = False,
     ) -> RenderedTokens:
-        if not messages:
-            raise ValueError("No messages provided.")
-
         builder = _TokenBuilder(self._tokenizer)
         first_is_system = messages[0].get("role") == "system"
         loop_start = 1 if first_is_system else 0
@@ -262,7 +251,7 @@ class PrimeQwen3Renderer(TokenRenderer):
             )
             system_segments: list[tuple[str, bool]] = [("system\n", False)]
             if first_is_system:
-                system_segments.append((self._content(messages[0]), True))
+                system_segments.append((messages[0]["content"], True))
             else:
                 system_segments.append((self._default_tool_system, False))
 
@@ -346,7 +335,7 @@ class PrimeQwen3Renderer(TokenRenderer):
             content=False,
         )
         builder.emit_segments(
-            [(role + "\n", False), (self._content(message), True)],
+            [(role + "\n", False), (message["content"], True)],
             message_index,
             sampled=False,
         )
@@ -369,7 +358,7 @@ class PrimeQwen3Renderer(TokenRenderer):
         message_index: int,
         builder: _TokenBuilder,
     ) -> None:
-        content = self._content(message)
+        content = message["content"]
         builder.emit_special(
             self._im_start,
             message_index,
@@ -437,8 +426,7 @@ class PrimeQwen3Renderer(TokenRenderer):
         message_index: int,
         builder: _TokenBuilder,
     ) -> None:
-        content = message.get("content")
-        trimmed_content = content.strip() if isinstance(content, str) else ""
+        trimmed_content = message["content"].strip()
         opener_segments = [("assistant\n", False)]
         if trimmed_content:
             opener_segments.append((trimmed_content + "\n\n", True))
@@ -460,49 +448,31 @@ class PrimeQwen3Renderer(TokenRenderer):
 
         tool_calls = message.get("tool_calls") or []
         for tool_call_index, tool_call in enumerate(tool_calls):
-            raw_call: Any = tool_call
-            if isinstance(raw_call, Mapping) and isinstance(
-                raw_call.get("function"), Mapping
-            ):
-                raw_call = raw_call["function"]
-            if not isinstance(raw_call, Mapping):
-                raise TypeError("Tool calls must be mappings.")
-
+            name, arguments = name_and_arguments(tool_call)
             builder.emit_special(
                 self._tool_call,
                 message_index,
                 sampled=True,
                 content=True,
             )
-            call_text = "\n<function=" + str(raw_call.get("name", "")) + ">\n"
-            if "arguments" in raw_call:
-                arguments = raw_call["arguments"]
-                # OpenAI canonical form serializes arguments as a JSON string;
-                # degrade malformed payloads to no parameters like Qwen3.5.
-                if isinstance(arguments, str):
-                    try:
-                        arguments = load_json(arguments)
-                    except ValueError:
-                        arguments = {}
-                if not isinstance(arguments, Mapping):
-                    arguments = {}
-                for argument_name, argument_value in arguments.items():
-                    value_text = (
-                        json.dumps(argument_value, ensure_ascii=False)
-                        if isinstance(argument_value, Mapping)
-                        or (
-                            isinstance(argument_value, Sequence)
-                            and not isinstance(argument_value, (str, bytes, bytearray))
-                        )
-                        else str(argument_value)
+            call_text = "\n<function=" + name + ">\n"
+            for argument_name, argument_value in arguments.items():
+                value_text = (
+                    json.dumps(argument_value, ensure_ascii=False)
+                    if isinstance(argument_value, Mapping)
+                    or (
+                        isinstance(argument_value, Sequence)
+                        and not isinstance(argument_value, (str, bytes, bytearray))
                     )
-                    call_text += (
-                        "<parameter="
-                        + str(argument_name)
-                        + ">\n"
-                        + value_text
-                        + "\n</parameter>\n"
-                    )
+                    else str(argument_value)
+                )
+                call_text += (
+                    "<parameter="
+                    + str(argument_name)
+                    + ">\n"
+                    + value_text
+                    + "\n</parameter>\n"
+                )
             call_text += "</function>\n"
             builder.emit_text(
                 call_text,
@@ -567,7 +537,7 @@ class PrimeQwen3Renderer(TokenRenderer):
             content=False,
         )
         builder.emit_segments(
-            [("\n", False), (self._content(message), True), ("\n", False)],
+            [("\n", False), (message["content"], True), ("\n", False)],
             message_index,
             sampled=False,
         )
@@ -643,7 +613,7 @@ class PrimeQwen3Renderer(TokenRenderer):
     def get_stop_token_ids(self) -> list[int]:
         return [self._im_end, self._endoftext]
 
-    def bridge_to_next_turn(
+    def _bridge(
         self,
         previous_prompt_ids: list[int],
         previous_completion_ids: list[int],
@@ -651,13 +621,6 @@ class PrimeQwen3Renderer(TokenRenderer):
         *,
         tools: list[ToolSpec] | None = None,  # noqa: ARG002
     ) -> RenderedTokens | None:
-        if (
-            not previous_prompt_ids
-            or not new_messages
-            or reject_assistant_in_extension(new_messages)
-        ):
-            return None
-
         boundary = scan_reasoning(
             self._tokenizer,
             previous_completion_ids,

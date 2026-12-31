@@ -64,6 +64,8 @@ from renderers.configs import GptOssRendererConfig
 from renderers.parsing import harmony_blocks, parse_gpt_oss
 from renderers.stream import TokenRenderer, TokenStream
 
+_INSTRUCTIONS = "# Instructions\n\n"
+
 
 def _reasoning_effort(effort: str | None) -> ReasoningEffort:
     if effort is None:
@@ -124,6 +126,10 @@ def _arguments_to_str(arguments: Any) -> str:
 class GptOssRenderer(TokenRenderer):
     """Deterministic message → token renderer for OpenAI gpt-oss (harmony)."""
 
+    content_format = None
+    supports_previous_tool_call_ids = True
+    names_tool_results = True
+
     @property
     def is_prefix_stable(self) -> bool:
         """Whether full renders preserve completed conversation prefixes."""
@@ -171,16 +177,13 @@ class GptOssRenderer(TokenRenderer):
 
     # ── render ───────────────────────────────────────────────────────────────
 
-    def render(
+    def _render_messages(
         self,
         messages: list[Message],
         *,
         tools: list[ToolSpec] | None = None,
         add_generation_prompt: bool = False,
     ) -> RenderedTokens:
-        if not messages:
-            raise ValueError("No messages provided.")
-
         out = self._stream()
         first = 1 if messages[0].get("role") in ("system", "developer") else 0
         instructions = _content_text(messages[0].get("content")) if first else ""
@@ -223,11 +226,13 @@ class GptOssRenderer(TokenRenderer):
         start = len(out.token_ids)
         out.ids(ids, index)
         if instructions:
-            # What an empty message doesn't have is the caller's text.
+            # The caller's text is between our heading and what a message without
+            # instructions has too.
+            message = len(ids) - ids[::-1].index(self._message)
+            before = message + len(self._encode(_INSTRUCTIONS))
             empty = self._preamble_ids("", tools, developer=True)
-            before = len(os.path.commonprefix([ids, empty]))
             after = len(
-                os.path.commonprefix([ids[before:][::-1], empty[before:][::-1]])
+                os.path.commonprefix([ids[before:][::-1], empty[message:][::-1]])
             )
             for k in range(start + before, start + len(ids) - after):
                 out.is_content[k] = True
@@ -284,7 +289,7 @@ class GptOssRenderer(TokenRenderer):
             self._add_block(out, "user", text, index)
         elif role in ("system", "developer"):
             if text or isinstance(msg.get("content"), str):
-                self._add_block(out, "developer", f"# Instructions\n\n{text}", index)
+                self._add_block(out, "developer", text, index, heading=_INSTRUCTIONS)
         elif role == "tool":
             author = _function_name(tool_name or "unknown")
             header = f"{author} to=assistant"
@@ -329,6 +334,7 @@ class GptOssRenderer(TokenRenderer):
         index: int,
         *,
         channel: str = "",
+        heading: str = "",
         end: int | None = None,
         sampled: bool = False,
     ) -> None:
@@ -339,7 +345,10 @@ class GptOssRenderer(TokenRenderer):
             out.special(self._channel, index, is_sampled=sampled, is_content=sampled)
             out.text(channel, index, is_sampled=sampled, is_content=sampled)
         out.special(self._message, index, is_sampled=sampled, is_content=sampled)
-        out.text(body, index, is_sampled=sampled, is_content=True)
+        start = len(out.token_ids)
+        out.text(heading + body, index, is_sampled=sampled, is_content=True)
+        for k in range(start, start + len(self._encode(heading))):
+            out.is_content[k] = False
         end = self._end if end is None else end
         out.special(end, index, is_sampled=sampled, is_content=sampled)
 
@@ -405,7 +414,7 @@ class GptOssRenderer(TokenRenderer):
     def get_stop_token_ids(self) -> list[int]:
         return [self._return, self._call]
 
-    def bridge_to_next_turn(
+    def _bridge(
         self,
         previous_prompt_ids: list[int],
         previous_completion_ids: list[int],
@@ -414,13 +423,9 @@ class GptOssRenderer(TokenRenderer):
         tools: list[ToolSpec] | None = None,
     ) -> RenderedTokens | None:
         """Append the new messages as :meth:`render` writes them."""
-        if (
-            not previous_prompt_ids
-            or not new_messages
-            or any(
-                m.get("role") not in ("tool", "user", "system", "developer")
-                for m in new_messages
-            )
+        if any(
+            m.get("role") not in ("tool", "user", "system", "developer")
+            for m in new_messages
         ):
             return None
 
@@ -468,18 +473,6 @@ class GptOssRenderer(TokenRenderer):
             return None
 
         names = extract_message_tool_names(new_messages)
-        if any(
-            m["role"] == "tool" and not name for m, name in zip(new_messages, names)
-        ):
-            # Only the sampled call can name these results.
-            parsed = self.parse_response(
-                previous_completion_ids, prompt_ids=previous_prompt_ids
-            )
-            called = {call.name for call in parsed.tool_calls}
-            if len(called) != 1:
-                return None
-            names = [name or next(iter(called)) for name in names]
-
         out = self._stream(previous_ids)
         for i, msg in enumerate(new_messages):
             self._add_message(out, msg, i, names[i])

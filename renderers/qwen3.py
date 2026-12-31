@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from renderers.media import text_of
 from renderers.reasoning import scan_reasoning, prompt_ends_in_reasoning
 
 from renderers.base import (
@@ -36,10 +37,10 @@ from renderers.base import (
     Tokenizer,
     _prefilled_len,
     message_reasoning,
-    reject_assistant_in_extension,
     resolve_thinking_retention,
     should_rerender_for_thinking_retention,
     trim_to_turn_close,
+    name_and_arguments,
 )
 from renderers.configs import (
     BaseRendererConfig,
@@ -72,6 +73,8 @@ _EMPTY_THINK = "<think>\n\n</think>\n\n"
 
 class Qwen3Renderer(TokenRenderer):
     """Deterministic message → token renderer for Qwen3 models."""
+
+    content_format = "string"
 
     _config_cls: type[BaseRendererConfig] = Qwen3RendererConfig
     _has_reasoning = True
@@ -112,31 +115,10 @@ class Qwen3Renderer(TokenRenderer):
         self._think_end = self._token_id("</think>")
 
     @staticmethod
-    def _content_text(content) -> str:
-        """Return the text parts of a message in a renderer-safe form.
-
-        Qwen3's native template is text-only, but text-only messages can also
-        use OpenAI-style content lists: ``[{"type": "text", "text": ...}]``.
-        Treat both representations identically instead of silently dropping
-        the message body.
-        """
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            parts: list[str] = []
-            for item in content:
-                if isinstance(item, str):
-                    parts.append(item)
-                elif isinstance(item, dict) and isinstance(item.get("text"), str):
-                    parts.append(item["text"])
-            return "".join(parts)
-        return ""
-
-    @staticmethod
     def _is_user_query_message(msg: Message) -> bool:
         if msg.get("role") != "user":
             return False
-        content = Qwen3Renderer._content_text(msg.get("content"))
+        content = text_of(msg["content"])
         return not (
             content.startswith("<tool_response>")
             and content.endswith("</tool_response>")
@@ -149,16 +131,13 @@ class Qwen3Renderer(TokenRenderer):
                 return i
         return len(messages) - 1
 
-    def render(
+    def _render_messages(
         self,
         messages: list[Message],
         *,
         tools: list[ToolSpec] | None = None,
         add_generation_prompt: bool = False,
     ) -> RenderedTokens:
-        if not messages:
-            raise ValueError("No messages provided.")
-
         out = TokenStream(self._tokenizer)
 
         # ── 1. System + tools ───────────────────────────────────────
@@ -174,7 +153,7 @@ class Qwen3Renderer(TokenRenderer):
             # JSON as message body.
             segments: list[tuple[str, bool]] = [("system\n", False)]
             if first_is_system:
-                sys_content = self._content_text(messages[0].get("content"))
+                sys_content = messages[0]["content"]
                 if sys_content:
                     segments.append((sys_content, True))
                 segments.append(("\n\n", False))
@@ -187,7 +166,7 @@ class Qwen3Renderer(TokenRenderer):
             out.text("\n", sys_idx)
         elif first_is_system:
             out.special(self._im_start, 0)
-            sys_content = self._content_text(messages[0].get("content"))
+            sys_content = messages[0]["content"]
             sys_segments: list[tuple[str, bool]] = [("system\n", False)]
             if sys_content:
                 sys_segments.append((sys_content, True))
@@ -202,7 +181,7 @@ class Qwen3Renderer(TokenRenderer):
         num_messages = len(messages)
         for i, msg in enumerate(messages):
             role = msg["role"]
-            content = self._content_text(msg.get("content"))
+            content = text_of(msg["content"])
 
             if role == "system":
                 if i == 0:
@@ -275,7 +254,7 @@ class Qwen3Renderer(TokenRenderer):
     def get_stop_token_ids(self) -> list[int]:
         return [self._im_end, self._endoftext]
 
-    def bridge_to_next_turn(
+    def _bridge(
         self,
         previous_prompt_ids: list[int],
         previous_completion_ids: list[int],
@@ -283,13 +262,6 @@ class Qwen3Renderer(TokenRenderer):
         *,
         tools: list[ToolSpec] | None = None,
     ) -> RenderedTokens | None:
-        if (
-            not previous_prompt_ids
-            or not new_messages
-            or reject_assistant_in_extension(new_messages)
-        ):
-            return None
-
         if self._has_reasoning:
             boundary = scan_reasoning(
                 self._tokenizer,
@@ -329,7 +301,7 @@ class Qwen3Renderer(TokenRenderer):
 
         for i, msg in enumerate(new_messages):
             role = msg.get("role")
-            content = self._content_text(msg.get("content"))
+            content = text_of(msg["content"])
             if role == "user":
                 out.special(self._im_start, i)
                 user_segments: list[tuple[str, bool]] = [("user\n", False)]
@@ -419,14 +391,8 @@ class Qwen3Renderer(TokenRenderer):
         out.ids(body_ids[n:], msg_idx, is_sampled=True, is_content=True)
 
         for tc_idx, tc in enumerate(tool_calls):
-            func = tc.get("function") or tc
-            name = func.get("name", "")
-            arguments = func.get("arguments", {})
-            args_str = (
-                json.dumps(arguments, ensure_ascii=False)
-                if not isinstance(arguments, str)
-                else arguments
-            )
+            name, arguments = name_and_arguments(tc)
+            args_str = json.dumps(arguments, ensure_ascii=False)
             if tc_idx > 0:
                 out.text("\n", msg_idx, is_sampled=True, is_content=True)
             out.special(self._tool_call, msg_idx, is_sampled=True, is_content=True)

@@ -50,21 +50,20 @@ from __future__ import annotations
 
 import json
 
+from renderers.media import text_of
 from renderers.reasoning import scan_reasoning, prompt_ends_in_reasoning
 
 from renderers.base import (
-    Content,
     Message,
     ParsedResponse,
     RenderedTokens,
     Tokenizer,
     ToolSpec,
-    load_json,
     message_reasoning,
-    reject_assistant_in_extension,
     resolve_thinking_retention,
     should_rerender_for_thinking_retention,
     unmark_prefill,
+    name_and_arguments,
 )
 from renderers.configs import (
     LagunaM1RendererConfig,
@@ -126,6 +125,8 @@ def _message_reasoning(msg: Message) -> str | None:
 
 
 class LagunaXS2Renderer(TokenRenderer):
+    content_format = "string"
+
     @property
     def is_prefix_stable(self) -> bool:
         """Whether full renders preserve completed conversation prefixes."""
@@ -161,44 +162,13 @@ class LagunaXS2Renderer(TokenRenderer):
         self._tool_call = self._token_id("<tool_call>")
         self._tool_call_end = self._token_id("</tool_call>")
 
-    @staticmethod
-    def _visible_text(content: Content | None) -> str:
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            parts: list[str] = []
-            for item in content:
-                if isinstance(item, dict) and item.get("type") == "text":
-                    parts.append(item.get("text", ""))
-            return "".join(parts)
-        return ""
-
-    @staticmethod
-    def _thinking_text(content: Content | None) -> str:
-        """Concatenate ``ThinkingPart`` entries from list-form content.
-
-        Used as a reasoning source in ``_render_assistant`` when neither
-        ``reasoning`` nor ``reasoning_content`` is present on the message.
-        Returns ``""`` for any non-list input.
-        """
-        if not isinstance(content, list):
-            return ""
-        parts: list[str] = []
-        for item in content:
-            if isinstance(item, dict) and item.get("type") == "thinking":
-                parts.append(item.get("thinking", ""))
-        return "".join(parts)
-
-    def render(
+    def _render_messages(
         self,
         messages: list[Message],
         *,
         tools: list[ToolSpec] | None = None,
         add_generation_prompt: bool = False,
     ) -> RenderedTokens:
-        if not messages:
-            raise ValueError("No messages provided.")
-
         out = TokenStream(self._tokenizer)
 
         out.special(self._eos)
@@ -208,7 +178,7 @@ class LagunaXS2Renderer(TokenRenderer):
         system_msg_idx = -1
         caller_has_system = bool(messages and messages[0].get("role") == "system")
         if caller_has_system:
-            system_content = self._visible_text(messages[0].get("content"))
+            system_content = messages[0]["content"]
             system_msg_idx = 0
 
         has_sys_content = bool(system_content and system_content.strip())
@@ -250,7 +220,7 @@ class LagunaXS2Renderer(TokenRenderer):
 
         # ── Per-message loop ──────────────────────────────────────────
         for i, msg in enumerate(messages):
-            content = self._visible_text(msg.get("content"))
+            content = text_of(msg["content"])
 
             match msg["role"]:
                 case "system":
@@ -327,7 +297,7 @@ class LagunaXS2Renderer(TokenRenderer):
     def get_stop_token_ids(self) -> list[int]:
         return [self._assistant_end, self._eos]
 
-    def bridge_to_next_turn(
+    def _bridge(
         self,
         previous_prompt_ids: list[int],
         previous_completion_ids: list[int],
@@ -335,13 +305,6 @@ class LagunaXS2Renderer(TokenRenderer):
         *,
         tools: list[ToolSpec] | None = None,
     ) -> RenderedTokens | None:
-        if (
-            not previous_prompt_ids
-            or not new_messages
-            or reject_assistant_in_extension(new_messages)
-        ):
-            return None
-
         boundary = scan_reasoning(
             self._tokenizer,
             previous_completion_ids,
@@ -361,44 +324,29 @@ class LagunaXS2Renderer(TokenRenderer):
         ):
             return None
 
-        # The canonical assistant-turn close is ``</assistant>``. ``〈|EOS|〉``
-        # also stops generation; either being the final token means the turn
-        # ended cleanly. Truncation (no stop token at the tail) synthesises
-        # ``</assistant>\n`` — the same scaffold the template emits.
+        # ``〈|EOS|〉`` ends a turn as well. A truncated turn has neither.
         previous_ids = list(previous_prompt_ids) + list(previous_completion_ids)
-        stop_ids = {self._assistant_end, self._eos}
         if (
-            not previous_ids[len(previous_prompt_ids) :]
-            or previous_ids[-1] not in stop_ids
+            not previous_completion_ids
+            or previous_completion_ids[-1] not in self.get_stop_token_ids()
         ):
             previous_ids.append(self._assistant_end)
-            previous_ids.extend(self._encode("\n"))
 
         out = TokenStream(self._tokenizer, previous_ids)
+        # The model stops before the newline that ends its turn in the template.
+        out.text("\n")
 
+        tags = {"user": "user", "system": "system", "tool": "tool_response"}
         for i, msg in enumerate(new_messages):
-            role = msg.get("role")
-            content = self._visible_text(msg.get("content"))
-            if role == "user":
-                segs: list[tuple[str, bool]] = [("<user>\n", False)]
-                if content:
-                    segs.append((content, True))
-                segs.append(("\n</user>\n", False))
-                out.segments(segs, i)
-            elif role == "system":
-                segs = [("<system>\n", False)]
-                if content:
-                    segs.append((content, True))
-                segs.append(("\n</system>\n", False))
-                out.segments(segs, i)
-            elif role == "tool":
-                segs = [("<tool_response>\n", False)]
-                if content:
-                    segs.append((content, True))
-                segs.append(("\n</tool_response>\n", False))
-                out.segments(segs, i)
-            else:
+            tag = tags.get(msg.get("role") or "")
+            if tag is None:
                 return None
+            content = text_of(msg["content"])
+            segs: list[tuple[str, bool]] = [(f"<{tag}>\n", False)]
+            if content:
+                segs.append((content, True))
+            segs.append((f"\n</{tag}>\n", False))
+            out.segments(segs, i)
 
         for token_id in self._generation_prompt_ids():
             out.special(token_id)
@@ -459,25 +407,17 @@ class LagunaXS2Renderer(TokenRenderer):
 
         tool_calls = msg.get("tool_calls") or []
         for tc in tool_calls:
-            func = tc.get("function") or tc
-            name = func.get("name", "")
-            arguments = func.get("arguments", {})
-            if isinstance(arguments, str):
-                try:
-                    arguments = load_json(arguments)
-                except ValueError:
-                    arguments = {}
+            name, arguments = name_and_arguments(tc)
 
             out.special(self._tool_call, msg_idx, is_sampled=True, is_content=True)
             inner = name + "\n"
-            if isinstance(arguments, dict):
-                for k, v in arguments.items():
-                    inner += "<arg_key>" + k + "</arg_key>\n"
-                    if isinstance(v, str):
-                        val_text = v
-                    else:
-                        val_text = json.dumps(v, ensure_ascii=False)
-                    inner += "<arg_value>" + val_text + "</arg_value>\n"
+            for k, v in arguments.items():
+                inner += "<arg_key>" + k + "</arg_key>\n"
+                if isinstance(v, str):
+                    val_text = v
+                else:
+                    val_text = json.dumps(v, ensure_ascii=False)
+                inner += "<arg_value>" + val_text + "</arg_value>\n"
             out.text(inner, msg_idx, is_sampled=True, is_content=True)
             out.special(self._tool_call_end, msg_idx, is_sampled=True, is_content=True)
             out.text("\n", msg_idx, is_sampled=True, is_content=True)
@@ -493,16 +433,8 @@ class LagunaXS2Renderer(TokenRenderer):
         self, msg: Message, content: str
     ) -> tuple[str, str]:
         """Return the reasoning and the body as the templates split them."""
-        reasoning_content = ""
-        if isinstance(given := _message_reasoning(msg), str):
-            reasoning_content = given
-        else:
-            # When the caller stores reasoning as a ``ThinkingPart`` inside
-            # a list-form ``content`` (e.g. after parse_response →
-            # reserialize), pull it out here so it survives the re-render.
-            part_thinking = self._thinking_text(msg.get("content"))
-            if part_thinking:
-                reasoning_content = part_thinking
+        given = _message_reasoning(msg)
+        reasoning_content = given if isinstance(given, str) else ""
         if "</think>" in content:
             before, *_, content = content.split("</think>")
             if not reasoning_content:
@@ -599,16 +531,13 @@ class LagunaXS21Renderer(LagunaXS2Renderer):
         """
         return self.config.enable_thinking
 
-    def render(
+    def _render_messages(
         self,
         messages: list[Message],
         *,
         tools: list[ToolSpec] | None = None,
         add_generation_prompt: bool = False,
     ) -> RenderedTokens:
-        if not messages:
-            raise ValueError("No messages provided.")
-
         out = TokenStream(self._tokenizer, overlap_is_content=True)
 
         out.special(self._eos)
@@ -617,7 +546,7 @@ class LagunaXS21Renderer(LagunaXS2Renderer):
         system_content = self._default_system_message
         caller_has_system = bool(messages and messages[0].get("role") == "system")
         if caller_has_system:
-            system_content = self._visible_text(messages[0].get("content"))
+            system_content = messages[0]["content"]
 
         has_sys_content = bool(system_content and system_content.strip())
         # The template's gate is ``has_sys or tools or enable_thinking`` —
@@ -644,7 +573,7 @@ class LagunaXS21Renderer(LagunaXS2Renderer):
 
         # ── Per-message loop ──────────────────────────────────────────
         for i, msg in enumerate(messages):
-            content = self._visible_text(msg.get("content"))
+            content = text_of(msg["content"])
 
             match msg["role"]:
                 case "system":
@@ -714,7 +643,7 @@ class LagunaXS21Renderer(LagunaXS2Renderer):
             ),
         )
 
-    def bridge_to_next_turn(
+    def _bridge(
         self,
         previous_prompt_ids: list[int],
         previous_completion_ids: list[int],
@@ -722,13 +651,6 @@ class LagunaXS21Renderer(LagunaXS2Renderer):
         *,
         tools: list[ToolSpec] | None = None,
     ) -> RenderedTokens | None:
-        if (
-            not previous_prompt_ids
-            or not new_messages
-            or reject_assistant_in_extension(new_messages)
-        ):
-            return None
-
         boundary = scan_reasoning(
             self._tokenizer,
             previous_completion_ids,
@@ -773,7 +695,7 @@ class LagunaXS21Renderer(LagunaXS2Renderer):
             role = msg.get("role")
             if role not in _OPEN:
                 return None
-            content = self._visible_text(msg.get("content"))
+            content = text_of(msg["content"])
             lead = "\n" if i == 0 else ""
             segs: list[tuple[str, bool]] = [(lead + _OPEN[role], False)]
             if content:
@@ -796,13 +718,8 @@ class LagunaXS21Renderer(LagunaXS2Renderer):
         msg_idx: int,
         content: str,
     ) -> None:
-        reasoning_content = ""
-        if isinstance(given := _message_reasoning(msg), str):
-            reasoning_content = given
-        else:
-            part_thinking = self._thinking_text(msg.get("content"))
-            if part_thinking:
-                reasoning_content = part_thinking
+        given = _message_reasoning(msg)
+        reasoning_content = given if isinstance(given, str) else ""
 
         # ``<assistant>`` plus the think tag that follows are exactly the
         # generation prompt for the active mode — template-injected
@@ -827,25 +744,17 @@ class LagunaXS21Renderer(LagunaXS2Renderer):
 
         tool_calls = msg.get("tool_calls") or []
         for tc in tool_calls:
-            func = tc.get("function") or tc
-            name = func.get("name", "")
-            arguments = func.get("arguments", {})
-            if isinstance(arguments, str):
-                try:
-                    arguments = load_json(arguments)
-                except ValueError:
-                    arguments = {}
+            name, arguments = name_and_arguments(tc)
 
             out.special(self._tool_call, msg_idx, is_sampled=True, is_content=True)
             inner = name
-            if isinstance(arguments, dict):
-                for k, v in arguments.items():
-                    inner += "<arg_key>" + k + "</arg_key>"
-                    if isinstance(v, str):
-                        val_text = v
-                    else:
-                        val_text = json.dumps(v, ensure_ascii=False)
-                    inner += "<arg_value>" + val_text + "</arg_value>"
+            for k, v in arguments.items():
+                inner += "<arg_key>" + k + "</arg_key>"
+                if isinstance(v, str):
+                    val_text = v
+                else:
+                    val_text = json.dumps(v, ensure_ascii=False)
+                inner += "<arg_value>" + val_text + "</arg_value>"
             out.text(inner, msg_idx, is_sampled=True, is_content=True)
             out.special(self._tool_call_end, msg_idx, is_sampled=True, is_content=True)
 

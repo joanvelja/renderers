@@ -1,1213 +1,414 @@
-"""Multimodal parity tests, parameterized by ``(model, modality)``.
+"""Images and audio in every model of ``MULTIMODAL_MODELS``.
 
-``MULTIMODAL_MODELS`` in ``renderers.base`` declares which checkpoints
-support which non-text modalities. This test matrix iterates over every
-``(model, modality)`` pair and asserts:
-
-1. **Token byte-parity** — ``Renderer.render_ids(...)`` matches
-   ``processor.apply_chat_template(..., tokenize=False)`` piped through
-   ``processor(images=..., text=..., return_tensors="pt")["input_ids"]``.
-2. **Placeholder anchoring** — ``RenderedTokens.multi_modal_data.mm_placeholders``
-   exactly cover the runs of the modality's placeholder token id
-   (``<|image_pad|>`` for images, ``<|video_pad|>`` for videos).
-3. **Bridge byte-parity** — ``bridge_to_next_turn`` with new multimodal
-   messages produces the same token sequence as a fresh full render of
-   the combined message list.
-
-Tests skip per-pair when:
-- Optional private model metadata is unavailable locally.
-- The model lists a modality the renderer doesn't yet support
-  (``NotImplementedError`` in ``render``).
-- ``Pillow`` / ``torch`` are missing.
+A renderer writes one token per image or clip and lists it in ``media``. The
+inference engine gets the raw media next to the token ids and puts the right
+number of tokens there.
 """
 
 from __future__ import annotations
 
+import re
+
 import pytest
+from jinja2 import TemplateError
 
-from renderers import (
-    MULTIMODAL_MODELS,
-    Qwen3VLRenderer,
-    create_renderer,
+from renderers import MULTIMODAL_MODELS, create_renderer
+from renderers.base import (
+    MODEL_RENDERER_MAP,
+    build_training_sample,
+    build_trajectory_step,
+    is_multimodal,
 )
-from renderers.base import MODEL_RENDERER_MAP, is_multimodal
 from renderers.configs import _config_class_for
-from tests.model_assets import load_test_processor, model_revision
-from tests.model_assets import load_test_tokenizer as load_tokenizer
+from renderers.media import media_kind
+from tests.model_assets import load_test_tokenizer, official_tokenizer
+from tests.models import MODELS
+
+pytestmark = pytest.mark.model
+
+INKLING = "thinkingmachines/Inkling"
+INKLING_2 = "thinkingmachines/Inkling-2-Mini"
+AUDIO = {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
+VIDEO = {"type": "video_url", "video_url": {"url": "https://example.invalid/a.mp4"}}
+IMAGE_MODELS = [m.name for m in MODELS if "image" in MULTIMODAL_MODELS.get(m.name, ())]
+CASES = [(m, k) for m in IMAGE_MODELS for k in sorted(MULTIMODAL_MODELS[m])]
 
 
-def _config_for_model(model_name: str, **kwargs):
-    renderer_name = MODEL_RENDERER_MAP[model_name]
-    return _config_class_for(renderer_name)(**kwargs)
+def _renderer(model, **config):
+    config_class = _config_class_for(MODEL_RENDERER_MAP[model])
+    return create_renderer(load_test_tokenizer(model), config_class(**config))
 
 
-def _config_with_add_vision_id(model_name: str, add_vision_id: bool):
-    """Build the typed config for ``model_name`` (resolved via
-    ``MODEL_RENDERER_MAP``) with ``add_vision_id`` set. The qwen_vl
-    family — Qwen3.5 and Qwen3-VL — both expose this field."""
-    return _config_for_model(model_name, add_vision_id=add_vision_id)
+def _image(model, name="a"):
+    url = f"https://example.invalid/{name}.png"
+    if model.startswith("moonshotai/"):  # its template reads only this key
+        return {"type": "image_url", "image_url": url}
+    return {"type": "image", "image": url}
 
 
-pytest.importorskip("PIL", reason="Pillow required for multimodal tests")
-pytest.importorskip("torch", reason="torch required for multimodal tests")
-
-import numpy as np  # noqa: E402
-from PIL import Image  # noqa: E402
-
-pytestmark = [pytest.mark.model, pytest.mark.multimodal]
+def _text(text):
+    return {"type": "text", "text": text}
 
 
-# ---------------------------------------------------------------------------
-# Optional private metadata stays cache-only; public assets are pinned.
-# ---------------------------------------------------------------------------
+def _user(*content):
+    return {"role": "user", "content": list(content)}
 
 
-def _model_assets_available(model_name: str) -> bool:
-    """Download pinned public assets; keep optional private metadata cache-only."""
-    if model_name != "nvidia/NVIDIA-Nemotron-3.5-Super-EA-09112026":
-        model_revision(model_name)
-        return True
+def _answer(*content):
+    return {"role": "assistant", "content": list(content)}
 
+
+def _calls(*names):
+    return {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": f"functions.{name}:{i}",
+                "type": "function",
+                "function": {"name": name, "arguments": {}},
+            }
+            for i, name in enumerate(names)
+        ],
+    }
+
+
+def _result(name, i, *content):
+    return {
+        "role": "tool",
+        "tool_call_id": f"functions.{name}:{i}",
+        "name": name,
+        "content": list(content),
+    }
+
+
+def _chats(a, b):
+    return {
+        "one": [_user(_text("What's in this image?"), a)],
+        "only": [_user(a)],
+        "before text": [
+            {"role": "system", "content": "Be brief."},
+            _user(a, _text("Describe it.")),
+        ],
+        "two": [_user(_text("Compare "), a, _text(" with this:"), b)],
+        "adjacent": [_user(_text("Compare these:"), a, b, a)],
+        "whitespace": [_user(_text("  Look: "), a, _text(" What color?\n"))],
+        "two messages": [_user(a, _text("First?")), _user(b, a, _text("And now?"))],
+    }
+
+
+def _tool_chats(a, b):
+    ask = {"role": "user", "content": "Take a screenshot."}
+    return {
+        "result": [
+            ask,
+            _calls("shot"),
+            _result("shot", 0, _text("  Captured: "), a, _text(" Done.\n")),
+        ],
+        "three results": [
+            ask,
+            _calls("ping", "shot", "ping"),
+            _result("ping", 0, _text("pong")),
+            _result("shot", 1, _text("Screenshot:"), a),
+            _result("ping", 2, _text("pong"), b),
+        ],
+    }
+
+
+def _parts(messages):
+    return [
+        part
+        for message in messages
+        if isinstance(message["content"], list)
+        for part in message["content"]
+        if part["type"] != "text"
+    ]
+
+
+def _assert_matches_template(model, renderer, messages, **template_kwargs):
+    tokenizer = load_test_tokenizer(model)
     try:
-        model_revision(model_name)
-    except KeyError:
-        return False
-    return True
-
-
-# ---------------------------------------------------------------------------
-# Parametrization.
-# ---------------------------------------------------------------------------
-
-
-def _modality_cases():
-    """Flatten ``MULTIMODAL_MODELS`` into ``(model, modality)`` pairs."""
-    out: list[tuple[str, str]] = []
-    for model, modalities in MULTIMODAL_MODELS.items():
-        for modality in sorted(modalities):
-            out.append((model, modality))
-    return out
-
-
-_CASES = _modality_cases()
-
-
-# ---------------------------------------------------------------------------
-# Shared fixtures.
-# ---------------------------------------------------------------------------
-
-
-_loaded: dict[str, tuple] = {}
-
-
-def _load_processor_and_renderer(model_name: str):
-    if model_name not in _loaded:
-        tokenizer = load_tokenizer(model_name)
-        processor = load_test_processor(model_name)
-        renderer = create_renderer(tokenizer)
-        # Inject the pinned processor instead of lazily resolving the model again.
-        if hasattr(renderer, "_processor") and renderer._processor is None:
-            renderer._processor = processor
-        _loaded[model_name] = (tokenizer, processor, renderer)
-    return _loaded[model_name]
-
-
-@pytest.fixture(scope="module")
-def tiny_image():
-    """A small synthetic RGB image — keeps per-image-processor cost low."""
-    return Image.new("RGB", (224, 224), color=(128, 192, 255))
-
-
-# ---------------------------------------------------------------------------
-# Modality → (renderer-side content part, processor-side image-list builder).
-# Each modality has its own "make a content part" / "extract source images"
-# pair so the same parity machinery generalizes when video / audio land.
-# ---------------------------------------------------------------------------
-
-
-def _image_content_part(img):
-    return {"type": "image", "image": img}
-
-
-def _kimi_image_content_part(img):
-    # Kimi K2.5's ``KimiK25Processor._extract_medias_from_messages`` hard-
-    # reads ``content_part['image_url']`` (even when ``type == 'image'``).
-    # Use the OpenAI-ish ``image_url`` shape so the same messages feed both
-    # our renderer (which accepts both shapes) and Kimi's processor.
-    return {"type": "image_url", "image_url": img}
-
-
-def _detect_family(model_name: str) -> str:
-    """Map a HF model id to a coarse family for per-family processor dispatch.
-
-    Families differ in (a) the chat-template / vision-token format and (b)
-    the processor's ``__call__`` signature. Today:
-    - ``qwen_vl``: ``processor(images=..., text=..., return_tensors=...)``,
-      content parts shaped ``{"type": "image", "image": <PIL>}``.
-    - ``kimi_k25``: ``processor(messages=..., return_tensors=...)`` (does
-      template + image preprocessing in one call), content parts shaped
-      ``{"type": "image_url", "image_url": <PIL>}``.
-    - ``gemma4``: canonical Gemma turn grammar plus dynamic
-      ``<|image>`` + N x ``<|image|>`` + ``<image|>`` expansion.
-    """
-    if model_name.startswith("nvidia/NVIDIA-Nemotron-3.5"):
-        return "nemotron35"
-    if model_name.startswith("moonshotai/Kimi-K2.5") or model_name.startswith(
-        "moonshotai/Kimi-K2.6"
-    ):
-        return "kimi_k25"
-    if model_name.startswith("google/gemma-4-"):
-        return "gemma4"
-    if model_name in {
-        "thinkingmachines/Inkling",
-        "thinkingmachines/Inkling-Small",
-    }:
-        # Two-step processor call like Qwen-VL — processor(images=/audio=, text=)
-        # — but different placeholder tokens and a distinct audio modality.
-        return "inkling"
-    return "qwen_vl"
-
-
-def _qwen_vl_processor_input_ids(processor, messages, add_gp):
-    """Run the Qwen-VL family processor pipeline on ``messages``.
-
-    Two-step: ``apply_chat_template`` → text; collect images from messages;
-    ``processor(images=, text=)`` to get expanded ``input_ids``.
-    """
-    text = processor.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=add_gp
-    )
-    images = []
-    for msg in messages:
-        content = msg.get("content")
-        if not isinstance(content, list):
-            continue
-        for item in content:
-            if not isinstance(item, dict):
-                continue
-            if (
-                item.get("type") in ("image", "image_url")
-                or "image" in item
-                or "image_url" in item
-            ):
-                if "image" in item and not isinstance(item["image"], dict):
-                    images.append(item["image"])
-    return processor(images=images, text=text, return_tensors="pt")["input_ids"][
-        0
-    ].tolist()
-
-
-def _audio_content_part(audio):
-    return {"type": "audio", "audio": audio}
-
-
-def _inkling_audio_processor_input_ids(processor, messages, add_gp):
-    """Run Inkling's processor on audio-bearing ``messages``.
-
-    Two-step like the Qwen-VL image path, but collects audio waveforms and
-    passes them via ``audio=``. The template puts one ``<|unused_200053|>``
-    per audio placeholder; the processor expands it to one per mel frame.
-    """
-    text = processor.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=add_gp
-    )
-    audios = []
-    for msg in messages:
-        content = msg.get("content")
-        if not isinstance(content, list):
-            continue
-        for item in content:
-            if not (
-                isinstance(item, dict)
-                and item.get("type")
-                in (
-                    "audio",
-                    "input_audio",
-                    "audio_url",
-                )
-            ):
-                continue
-            for key in ("audio", "input_audio", "audio_url"):
-                if key in item:
-                    audios.append(item[key])
-                    break
-    return processor(audio=audios, text=text, return_tensors="pt")["input_ids"][
-        0
-    ].tolist()
-
-
-def _kimi_processor_input_ids(processor, messages, add_gp):
-    """Run Kimi K2.5's processor on ``messages`` (one-shot template+vision).
-
-    Kimi's ``__call__`` takes ``messages=`` directly and emits the template-
-    rendered ``input_ids`` along with ``pixel_values`` / ``grid_thws``. The
-    template puts ONE ``<|media_pad|>`` per image in ``input_ids``; per-patch
-    expansion lives in ``pixel_values`` and is handled inside the model.
-    """
-    out = processor(
-        messages=messages, add_generation_prompt=add_gp, return_tensors="pt"
-    )
-    return out["input_ids"][0].tolist()
-
-
-def _gemma4_processor_input_ids(processor, messages, add_gp):
-    """Run Gemma 4's template followed by its dynamic image expansion."""
-    text = processor.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=add_gp
-    )
-    images = []
-    for msg in messages:
-        content = msg.get("content")
-        if not isinstance(content, list):
-            continue
-        for item in content:
-            if not isinstance(item, dict):
-                continue
-            if item.get("type") in ("image", "image_url") or "image" in item:
-                raw = item.get("image")
-                if raw is not None:
-                    images.append(raw)
-    out = processor(images=[images], text=[text], return_tensors="pt")
-    return out["input_ids"][0].tolist()
-
-
-def _audio_sample():
-    """A 1-second 440 Hz mono tone at 16 kHz (Inkling's expected rate)."""
-    sr = 16000
-    t = np.arange(sr, dtype=np.float32) / sr
-    return (0.1 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
-
-
-def _sample_for(modality: str, tiny_image):
-    """The per-modality media item cases are built from."""
-    if modality == "image":
-        return tiny_image
-    if modality == "audio":
-        return _audio_sample()
-    raise NotImplementedError(f"No sample for modality {modality!r}.")
-
-
-def _modality_kit(modality: str, model_name: str):
-    family = _detect_family(model_name)
-    if modality == "image":
-        if family == "kimi_k25":
-            return {
-                "make_part": _kimi_image_content_part,
-                "placeholder_token": "<|media_pad|>",
-                "processor_input_ids": _kimi_processor_input_ids,
-            }
-        if family == "gemma4":
-            return {
-                "make_part": _image_content_part,
-                "placeholder_token": "<|image|>",
-                "processor_input_ids": _gemma4_processor_input_ids,
-            }
-        if family == "inkling":
-            # Inkling expands the single image placeholder to ``num_patches``
-            # ``<|unused_200054|>`` tokens; the processor call matches the
-            # Qwen-VL two-step (images=, text=).
-            return {
-                "make_part": _image_content_part,
-                "placeholder_token": "<|unused_200054|>",
-                "processor_input_ids": _qwen_vl_processor_input_ids,
-            }
-        if family == "nemotron35":
-            return {
-                "make_part": _image_content_part,
-                "placeholder_token": "<image>",
-                "processor_input_ids": _qwen_vl_processor_input_ids,
-            }
-        # Default: Qwen-VL family (Qwen3-VL, Qwen3.5, Qwen3.6).
-        return {
-            "make_part": _image_content_part,
-            "placeholder_token": "<|image_pad|>",
-            "processor_input_ids": _qwen_vl_processor_input_ids,
-        }
-    if modality == "audio":
-        if family == "inkling":
-            return {
-                "make_part": _audio_content_part,
-                "placeholder_token": "<|unused_200053|>",
-                "processor_input_ids": _inkling_audio_processor_input_ids,
-            }
-        raise NotImplementedError(
-            f"Audio test kit not implemented for family {family!r}."
+        expected = official_tokenizer(model).apply_chat_template(
+            messages,
+            tokenize=True,
+            add_generation_prompt=True,
+            return_dict=False,
+            **template_kwargs,
         )
-    raise NotImplementedError(
-        f"Test kit for modality {modality!r} not implemented yet."
-    )
+    except TemplateError:
+        with pytest.raises(ValueError):
+            renderer.render(messages)
+        return
+    rendered = renderer.render(messages, add_generation_prompt=True)
+    if model in (INKLING, INKLING_2):
+        # vLLM adds all placeholders after the marker. The template has one.
+        pads = ["<|unused_200053|>", "<|unused_200054|>"]
+        pads = tokenizer.convert_tokens_to_ids(pads)
+        expected = [t for t in expected if t not in pads]
+    assert rendered.token_ids == expected
 
-
-# ---------------------------------------------------------------------------
-# Cases.
-# ---------------------------------------------------------------------------
-
-
-def _build_cases(make_part, image):
-    """Per-modality message scenarios. ``make_part`` builds a content part
-    for the modality under test; ``image`` is the shared sample item."""
-    return [
-        pytest.param(
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "What's in this image?"},
-                        make_part(image),
-                    ],
-                }
-            ],
-            True,
-            id="single_image_in_user",
-        ),
-        pytest.param(
-            [
-                {"role": "system", "content": "Be concise."},
-                {
-                    "role": "user",
-                    "content": [
-                        make_part(image),
-                        {"type": "text", "text": "Describe it."},
-                    ],
-                },
-            ],
-            True,
-            id="image_before_text_with_system",
-        ),
-        pytest.param(
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "Compare these:"},
-                        make_part(image),
-                        make_part(image),
-                    ],
-                }
-            ],
-            True,
-            id="two_images_one_turn",
-        ),
-        pytest.param(
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        make_part(image),
-                        {"type": "text", "text": "First?"},
-                    ],
-                },
-                {"role": "assistant", "content": "It's a square."},
-                {
-                    "role": "user",
-                    "content": [
-                        make_part(image),
-                        {"type": "text", "text": "And now?"},
-                    ],
-                },
-            ],
-            True,
-            id="multi_turn_two_images",
-        ),
-        pytest.param(
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "  Look: "},
-                        make_part(image),
-                        {"type": "text", "text": " What color?\n"},
-                    ],
-                }
-            ],
-            True,
-            id="whitespace_around_text",
-        ),
+    # Some templates leave out the images of a system message.
+    parts = [m.part for m in rendered.media]
+    assert parts in (_parts(messages), _parts(messages[1:]))
+    offsets = [m.offset for m in rendered.media]
+    assert offsets == sorted(set(offsets))
+    for offset in offsets:
+        # The model never writes media. In an answer, only what it wrote is content.
+        role = messages[rendered.message_indices[offset]]["role"]
+        assert rendered.is_content[offset] == (role != "assistant")
+        assert not rendered.sampled_mask[offset]
+    for i, message in enumerate(messages):
+        if template_kwargs or message["role"] == "assistant":
+            continue  # the number of an image can share a token with the text
+        text = ""
+        for at, owner in enumerate(rendered.message_indices):
+            if owner == i and rendered.is_content[at]:
+                token = tokenizer.decode([rendered.token_ids[at]])
+                text += " " if at in offsets else token
+        parts = message["content"]
+        if isinstance(parts, list):
+            parts = " ".join(part.get("text") or "" for part in parts)
+        assert re.findall(r"\w+", text) == re.findall(r"\w+", parts)
+    images = [
+        i
+        for i, token in enumerate(expected)
+        if renderer.mm_token_type_id_map.get(token) == 1
     ]
+    assert images == [m.offset for m in rendered.media if m.kind == "image"]
 
 
-def _build_tool_image_cases(make_part, image):
-    """Tool-message image scenarios. Targets renderers that emit image
-    placeholders inside ``<tool_response>`` blocks. Browser-agent style
-    trajectories produce post-action screenshots as tool responses, so
-    handling images here is load-bearing for that workload."""
-    return [
-        pytest.param(
-            [
-                {"role": "user", "content": "Take a screenshot."},
-                {
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [
-                        {
-                            "id": "c1",
-                            "type": "function",
-                            "function": {"name": "screenshot", "arguments": {}},
-                        }
-                    ],
-                },
-                {
-                    "role": "tool",
-                    "tool_call_id": "c1",
-                    "content": [
-                        {"type": "text", "text": "  Captured: "},
-                        make_part(image),
-                        {"type": "text", "text": " Done.\n"},
-                    ],
-                },
-            ],
-            True,
-            id="tool_response_whitespace_around_text",
-        ),
-        pytest.param(
-            [
-                {"role": "user", "content": "Take a screenshot."},
-                {
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [
-                        {
-                            "id": "c1",
-                            "type": "function",
-                            "function": {"name": "screenshot", "arguments": {}},
-                        }
-                    ],
-                },
-                {
-                    "role": "tool",
-                    "tool_call_id": "c1",
-                    "content": [
-                        {"type": "text", "text": "Screenshot captured."},
-                        make_part(image),
-                    ],
-                },
-            ],
-            False,
-            id="tool_response_with_image",
-        ),
-        pytest.param(
-            [
-                {"role": "user", "content": "Screenshot then describe."},
-                {
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [
-                        {
-                            "id": "c1",
-                            "type": "function",
-                            "function": {"name": "screenshot", "arguments": {}},
-                        }
-                    ],
-                },
-                {
-                    "role": "tool",
-                    "tool_call_id": "c1",
-                    "content": [
-                        {"type": "text", "text": "Done:"},
-                        make_part(image),
-                    ],
-                },
-                {"role": "assistant", "content": "A square."},
-                {"role": "user", "content": "Now show me the next page."},
-                {
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [
-                        {
-                            "id": "c2",
-                            "type": "function",
-                            "function": {"name": "screenshot", "arguments": {}},
-                        }
-                    ],
-                },
-                {
-                    "role": "tool",
-                    "tool_call_id": "c2",
-                    "content": [
-                        {"type": "text", "text": "Next page:"},
-                        make_part(image),
-                    ],
-                },
-            ],
-            False,
-            id="multi_turn_tool_response_images",
-        ),
-        pytest.param(
-            [
-                {"role": "user", "content": "Run a few tools."},
-                {
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [
-                        {
-                            "id": "c1",
-                            "type": "function",
-                            "function": {"name": "ping", "arguments": {}},
-                        },
-                        {
-                            "id": "c2",
-                            "type": "function",
-                            "function": {"name": "screenshot", "arguments": {}},
-                        },
-                        {
-                            "id": "c3",
-                            "type": "function",
-                            "function": {"name": "ping", "arguments": {}},
-                        },
-                    ],
-                },
-                {"role": "tool", "tool_call_id": "c1", "content": "pong"},
-                {
-                    "role": "tool",
-                    "tool_call_id": "c2",
-                    "content": [
-                        {"type": "text", "text": "Screenshot:"},
-                        make_part(image),
-                    ],
-                },
-                {"role": "tool", "tool_call_id": "c3", "content": "pong"},
-            ],
-            False,
-            id="consecutive_tools_mixed_media",
-        ),
-    ]
+@pytest.mark.parametrize("model,kind", CASES)
+@pytest.mark.parametrize("case", _chats(None, None))
+def test_matches_the_template(model, kind, case):
+    media = [AUDIO, AUDIO] if kind == "audio" else [_image(model), _image(model, "b")]
+    _assert_matches_template(model, _renderer(model), _chats(*media)[case])
 
 
-# ---------------------------------------------------------------------------
-# Tests.
-# ---------------------------------------------------------------------------
+# Inkling's template leaves out such content. vLLM doesn't.
+@pytest.mark.parametrize("model", [m for m in IMAGE_MODELS if m != INKLING])
+@pytest.mark.parametrize("case", _tool_chats(None, None))
+def test_tool_results_match_the_template(model, case):
+    messages = _tool_chats(_image(model), _image(model, "b"))[case]
+    # Without thinking, Gemma's renderer keeps the empty thought of the prompt.
+    options = {"enable_thinking": True} if "gemma" in model else {}
+    _assert_matches_template(model, _renderer(model, **options), messages, **options)
 
 
-def _skip_for_disabled_thinking_deviation(renderer, case_id) -> bool:
-    """Skip processor parity where a disabled-thinking renderer deliberately
-    preserves a generation-prefilled empty thought wrapper on assistant history.
-
-    The Qwen family deviates only once the assistant is before a later user
-    query. Gemma 4's 26B/31B revision never re-emits its generation prefill in
-    the upstream template, so every media case containing an assistant turn is
-    affected. Sampled-token stability is covered separately.
-    """
-    from renderers.gemma4 import Gemma4Renderer
-    from renderers.qwen35 import Qwen35Renderer
-
-    qwen_deviation = (
-        isinstance(renderer, Qwen35Renderer)
-        and getattr(renderer.config, "enable_thinking", True) is False
-        and case_id
-        in (
-            "multi_turn_two_images",
-            "multi_turn_tool_response_images",
-        )
-    )
-    gemma4_deviation = (
-        isinstance(renderer, Gemma4Renderer)
-        and getattr(renderer.config, "enable_thinking", True) is False
-        and case_id
-        in (
-            "multi_turn_two_images",
-            "tool_response_whitespace_around_text",
-            "tool_response_with_image",
-            "multi_turn_tool_response_images",
-            "consecutive_tools_mixed_media",
-        )
-    )
-    return qwen_deviation or gemma4_deviation
+@pytest.mark.parametrize("model", IMAGE_MODELS)
+def test_numbered_images_match_the_template(model):
+    fields = _config_class_for(MODEL_RENDERER_MAP[model]).model_fields
+    if "add_vision_id" not in fields:
+        pytest.skip("the template has no add_vision_id")
+    renderer = _renderer(model, add_vision_id=True)
+    for messages in _chats(_image(model), _image(model, "b")).values():
+        _assert_matches_template(model, renderer, messages, add_vision_id=True)
 
 
-def _supports_tool_message_images(renderer) -> bool:
-    """True iff this renderer emits image placeholders inside tool-response
-    content. Renderers without the feature silently drop image parts in tool
-    content; as they grow the feature they get added here and the test starts
-    asserting against them."""
-    from renderers.gemma4 import Gemma4Renderer
-    from renderers.kimi_k25 import KimiK25Renderer
-    from renderers.nemotron3 import Nemotron35Renderer
-    from renderers.qwen35 import Qwen35Renderer
-
-    return isinstance(
-        renderer,
-        (Qwen35Renderer, KimiK25Renderer, Gemma4Renderer, Nemotron35Renderer),
-    )
-
-
-@pytest.mark.parametrize(
-    "mm_model_name,modality", _CASES, ids=[f"{m}|{mo}" for m, mo in _CASES]
-)
-def test_multimodal_byte_parity_vs_processor(mm_model_name, modality, tiny_image):
-    """Token byte-parity with ``processor.apply_chat_template`` + ``processor(...)``.
-
-    Locks in the property that lets the inference engine see byte-identical
-    token ids regardless of whether the prompt is templated server-side
-    (MITO) or rendered client-side via this package.
-    """
-    if not _model_assets_available(mm_model_name):
-        pytest.skip(
-            f"{mm_model_name}: optional private model metadata not cached locally"
-        )
-
-    kit = _modality_kit(modality, mm_model_name)
-    tokenizer, processor, renderer = _load_processor_and_renderer(mm_model_name)
-    sample = _sample_for(modality, tiny_image)
-
-    for case in _build_cases(kit["make_part"], sample):
-        messages, add_gp = case.values
-        if _skip_for_disabled_thinking_deviation(renderer, case.id):
-            continue
-
-        # Ours.
-        ours = renderer.render_ids(messages, add_generation_prompt=add_gp)
-
-        # Theirs: family-specific processor call. Qwen-VL is a two-step
-        # (apply_chat_template + processor(images=, text=)); Kimi K2.5 is
-        # a one-shot processor(messages=).
-        theirs = kit["processor_input_ids"](processor, messages, add_gp)
-
-        assert ours == theirs, (
-            f"{mm_model_name} / {modality} / case={case.id}: "
-            f"renderer diverges from processor.\n"
-            f"  ours[:80]={ours[:80]}\n  theirs[:80]={theirs[:80]}\n"
-            f"  len(ours)={len(ours)} len(theirs)={len(theirs)}"
-        )
-
-
-@pytest.mark.parametrize(
-    "mm_model_name,modality", _CASES, ids=[f"{m}|{mo}" for m, mo in _CASES]
-)
-def test_multimodal_placeholders_match_pad_runs(mm_model_name, modality, tiny_image):
-    """``mm_placeholders`` exactly cover the runs of the modality's pad token."""
-    if not _model_assets_available(mm_model_name):
-        pytest.skip(
-            f"{mm_model_name}: optional private model metadata not cached locally"
-        )
-
-    kit = _modality_kit(modality, mm_model_name)
-    tokenizer, _, renderer = _load_processor_and_renderer(mm_model_name)
-    pad_id = tokenizer.convert_tokens_to_ids(kit["placeholder_token"])
-    sample = _sample_for(modality, tiny_image)
-
-    for case in _build_cases(kit["make_part"], sample):
-        messages, add_gp = case.values
-        rendered = renderer.render(messages, add_generation_prompt=add_gp)
-
-        assert rendered.multi_modal_data is not None, (
-            f"{mm_model_name} / {modality} / {case.id}: render() returned no mm_data"
-        )
-
-        # Discover the actual pad-token runs in the token stream.
-        pad_runs: list[tuple[int, int]] = []
-        i, n = 0, len(rendered.token_ids)
-        while i < n:
-            if rendered.token_ids[i] == pad_id:
-                start = i
-                while i < n and rendered.token_ids[i] == pad_id:
-                    i += 1
-                pad_runs.append((start, i - start))
-            else:
-                i += 1
-
-        claimed = [
-            (p.offset, p.length)
-            for p in rendered.multi_modal_data.mm_placeholders.get(modality, [])
-        ]
-        assert claimed == pad_runs, (
-            f"{mm_model_name} / {modality} / {case.id}: "
-            f"mm_placeholders {claimed} vs actual pad runs {pad_runs}"
-        )
-
-
-@pytest.mark.parametrize(
-    "mm_model_name,modality", _CASES, ids=[f"{m}|{mo}" for m, mo in _CASES]
-)
-def test_multimodal_bridge_extends_and_carries_mm_data(
-    mm_model_name, modality, tiny_image
-):
-    """Bridge-to-next-turn invariants for the multimodal case.
-
-    The renderer is forced to ``thinking_retention="all"`` so this test
-    isolates multimodal bridge mechanics from thinking-retention policy.
-    Asserts three properties:
-
-    1. **Verbatim prefix**: ``bridged.token_ids`` begins with
-       ``previous_prompt_ids + previous_completion_ids``. Whatever the
-       sampler conditioned on stays bit-identical in the trainer's
-       reconstruction.
-
-    2. **mm_data carry-forward**: prior-turn images survive in the
-       merged ``mm_placeholders`` / ``mm_items`` / ``mm_hashes``, and
-       the new turn's images get appended.
-
-    3. **Extension covers new turn**: the tokens after the prefix
-       include the new ``<|image_pad|>``-or-``<|media_pad|>`` run for
-       the new turn's image, plus its placeholder is recorded with an
-       absolute offset inside the bridged sequence.
-    """
-    if not _model_assets_available(mm_model_name):
-        pytest.skip(
-            f"{mm_model_name}: optional private model metadata not cached locally"
-        )
-
-    kit = _modality_kit(modality, mm_model_name)
-    tokenizer, processor, _ = _load_processor_and_renderer(mm_model_name)
-    renderer = create_renderer(
-        tokenizer,
-        _config_for_model(mm_model_name, thinking_retention="all"),
-    )
-    if not getattr(renderer, "supports_multimodal_bridge", True):
-        pytest.skip(f"{type(renderer).__name__} uses full multimodal re-rendering")
-    if hasattr(renderer, "_processor") and renderer._processor is None:
-        renderer._processor = processor
-    sample = _sample_for(modality, tiny_image)
-
-    initial = [
-        {
-            "role": "user",
-            "content": [
-                kit["make_part"](sample),
-                {"type": "text", "text": "Turn one."},
-            ],
-        }
-    ]
-    new = [
-        {
-            "role": "user",
-            "content": [
-                kit["make_part"](sample),
-                {"type": "text", "text": "Turn two."},
-            ],
-        }
-    ]
-
-    initial_rendered = renderer.render(initial, add_generation_prompt=True)
-    prior_mm = initial_rendered.multi_modal_data
-    prior_counts = (
-        len(prior_mm.mm_placeholders.get(modality, [])),
-        len(prior_mm.mm_items.get(modality, [])),
-        len(prior_mm.mm_hashes.get(modality, [])),
-    )
-    # ``previous_completion_ids`` mirrors what a sampler would emit starting
-    # AFTER the prompt's assistant opener — response text then the renderer's
-    # own turn-close token.
-    close_id = renderer.get_stop_token_ids()[0]
-    # A thinking-prefilled prompt requires a sampled reasoning close before
-    # final content. Otherwise this fixture would be EOS inside reasoning.
-    prefix = tokenizer.decode(initial_rendered.token_ids, skip_special_tokens=False)
-    response = "</think>Saw it." if prefix.rstrip().endswith("<think>") else "Saw it."
-    completion_ids = tokenizer.encode(response, add_special_tokens=False) + [close_id]
-
-    bridged_raw = renderer.bridge_to_next_turn(
-        previous_prompt_ids=initial_rendered.token_ids,
-        previous_completion_ids=completion_ids,
-        new_messages=new,
-        previous_multi_modal_data=initial_rendered.multi_modal_data,
-    )
-    assert bridged_raw is not None, (
-        f"{mm_model_name} / {modality}: bridge returned None for multimodal extension"
-    )
-
-    # Multimodal bridges return ``RenderedTokens`` (text-only callers
-    # historically expected ``list[int]``; the per-renderer return
-    # type splits on whether ``mm_data`` is non-empty).
-    bridged_ids = (
-        bridged_raw.token_ids
-        if hasattr(bridged_raw, "token_ids")
-        else list(bridged_raw)
-    )
-    bridged_mm = getattr(bridged_raw, "multi_modal_data", None)
-
-    # (1) Verbatim prefix — what the sampler saw is what the trainer
-    # reconstructs.
-    prev = list(initial_rendered.token_ids) + list(completion_ids)
-    assert bridged_ids[: len(prev)] == prev, (
-        f"{mm_model_name} / {modality}: bridge prefix diverges from prev_prompt + prev_completion"
-    )
-    assert len(bridged_ids) > len(prev), (
-        f"{mm_model_name} / {modality}: bridge produced no extension tokens"
-    )
-
-    # (2) mm_data carry-forward — prior images survive, new ones are appended.
-    assert bridged_mm is not None, (
-        f"{mm_model_name} / {modality}: bridge dropped multi_modal_data"
-    )
-    placeholders = bridged_mm.mm_placeholders.get(modality, [])
-    assert len(placeholders) == 2, (
-        f"{mm_model_name} / {modality}: expected 2 image placeholders "
-        f"(1 carried + 1 new), got {len(placeholders)}"
-    )
-    items = bridged_mm.mm_items.get(modality, [])
-    hashes = bridged_mm.mm_hashes.get(modality, [])
-    assert len(items) == 2 and len(hashes) == 2
-
-    # (2b) The prior turn's sidecar is unchanged — the bridge copies the
-    # per-modality lists, so the carried-forward item doesn't grow the
-    # caller's previous_multi_modal_data in place.
-    assert (
-        (
-            len(prior_mm.mm_placeholders.get(modality, [])),
-            len(prior_mm.mm_items.get(modality, [])),
-            len(prior_mm.mm_hashes.get(modality, [])),
-        )
-        == prior_counts
-        == (1, 1, 1)
-    ), f"{mm_model_name} / {modality}: bridge mutated previous_multi_modal_data"
-
-    # (3) Extension contains the new turn's pad run, and its
-    # placeholder offset lands inside the extension region.
-    pad_id = tokenizer.convert_tokens_to_ids(kit["placeholder_token"])
-    extension = bridged_ids[len(prev) :]
-    assert pad_id in extension, (
-        f"{mm_model_name} / {modality}: new turn's placeholder pad missing from extension"
-    )
-    new_placeholder = placeholders[-1]
-    assert new_placeholder.offset >= len(prev), (
-        f"{mm_model_name} / {modality}: new placeholder offset {new_placeholder.offset} "
-        f"sits inside the carried-forward prefix (len={len(prev)})"
-    )
-
-
-def test_inkling_bridge_does_not_mutate_prior_mm_data(tiny_image):
-    """Bridging must not mutate the caller's ``previous_multi_modal_data`` —
-    the merge copies the per-modality lists, not just the outer dict, so a
-    carried-forward image doesn't grow the prior turn's list in place."""
-    model = "thinkingmachines/Inkling"
-    if not _model_assets_available(model):
-        pytest.skip(f"{model}: optional private model metadata not cached locally")
-
-    _, processor, renderer = _load_processor_and_renderer(model)
-    initial = [
-        {
-            "role": "user",
-            "content": [
-                _image_content_part(tiny_image),
-                {"type": "text", "text": "Turn one."},
-            ],
-        }
-    ]
-    rendered = renderer.render(initial, add_generation_prompt=True)
-    prior = rendered.multi_modal_data
-    assert prior is not None and len(prior.mm_placeholders["image"]) == 1
-
-    close_id = renderer.get_stop_token_ids()[0]
-    completion_ids = processor.tokenizer.encode("Saw it.", add_special_tokens=False) + [
-        close_id
-    ]
-    new = [
-        {
-            "role": "user",
-            "content": [
-                _image_content_part(tiny_image),
-                {"type": "text", "text": "Turn two."},
-            ],
-        }
-    ]
+@pytest.mark.parametrize("model,kind", CASES)
+def test_bridge_continues_the_prompt(model, kind):
+    fields = _config_class_for(MODEL_RENDERER_MAP[model]).model_fields
+    numbered = {"add_vision_id": True} if "add_vision_id" in fields else {}
+    renderer = _renderer(model, thinking_retention="all", **numbered)
+    media = [AUDIO, AUDIO] if kind == "audio" else [_image(model), _image(model, "b")]
+    prompt = renderer.render([_user(media[0])], add_generation_prompt=True)
+    # A short answer. Its content doesn't matter for the images.
+    answer = load_test_tokenizer(model).encode("Yes.", add_special_tokens=False)
+    completion = [*answer, renderer.get_stop_token_ids()[0]]
+    if load_test_tokenizer(model).decode(prompt.token_ids).rstrip().endswith("<think>"):
+        end = load_test_tokenizer(model).encode("</think>", add_special_tokens=False)
+        completion = [*end, *completion]
     bridged = renderer.bridge_to_next_turn(
-        rendered.token_ids,
-        completion_ids,
-        new,
-        previous_multi_modal_data=prior,
+        prompt.token_ids, completion, [_user(media[1], _text("And now?"))]
     )
     assert bridged is not None
-
-    # The prior sidecar is unchanged; the bridged one carries both images.
-    assert len(prior.mm_placeholders["image"]) == 1
-    assert len(prior.mm_hashes["image"]) == 1
-    assert len(prior.mm_items["image"]) == 1
-    assert len(bridged.multi_modal_data.mm_placeholders["image"]) == 2
-
-
-def test_modality_registry_models_route_to_renderer():
-    """Every model in ``MULTIMODAL_MODELS`` resolves to a concrete renderer
-    via ``create_renderer(renderer='auto')``. Guards against drift between
-    the multimodal registry and ``MODEL_RENDERER_MAP``."""
-    for model_name in MULTIMODAL_MODELS:
-        if not _model_assets_available(model_name):
-            continue
-        tokenizer = load_tokenizer(model_name)
-        renderer = create_renderer(tokenizer)
-        assert is_multimodal(renderer), model_name
+    previous = [*prompt.token_ids, *completion]
+    assert bridged.token_ids[: len(previous)] == previous
+    [new] = bridged.media
+    assert (new.kind, new.part) == (kind, media[1])
+    assert new.offset >= len(previous)
+    if numbered:
+        assert "Picture 2: " in load_test_tokenizer(model).decode(bridged.token_ids)
 
 
-@pytest.mark.parametrize(
-    "mm_model_name,modality", _CASES, ids=[f"{m}|{mo}" for m, mo in _CASES]
-)
-def test_tool_response_image_byte_parity(mm_model_name, modality, tiny_image):
-    """Tool-message image parity vs ``processor.apply_chat_template`` + ``processor(...)``.
-
-    Browser-agent SFT traces carry post-action screenshots as ``tool``
-    responses. Renderers that drop those image parts silently — historically
-    every Qwen-VL family renderer did — produce token streams that diverge
-    from the HF processor and lose most of the visual learning signal.
-    Skipped for renderers that haven't grown the feature yet; flips to a
-    real assertion as they do.
-    """
-    if modality != "image":
-        pytest.skip("Tool-response media path is image-only for now.")
-    if not _model_assets_available(mm_model_name):
-        pytest.skip(
-            f"{mm_model_name}: optional private model metadata not cached locally"
-        )
-
-    kit = _modality_kit(modality, mm_model_name)
-    tokenizer, processor, renderer = _load_processor_and_renderer(mm_model_name)
-
-    if not _supports_tool_message_images(renderer):
-        pytest.skip(
-            f"{type(renderer).__name__} does not yet emit images inside tool responses"
-        )
-
-    for case in _build_tool_image_cases(kit["make_part"], tiny_image):
-        messages, add_gp = case.values
-        if _skip_for_disabled_thinking_deviation(renderer, case.id):
-            continue
-        ours = renderer.render_ids(messages, add_generation_prompt=add_gp)
-        theirs = kit["processor_input_ids"](processor, messages, add_gp)
-        assert ours == theirs, (
-            f"{mm_model_name} / tool / case={case.id}: "
-            f"renderer diverges from processor.\n"
-            f"  len(ours)={len(ours)} len(theirs)={len(theirs)}\n"
-            f"  ours[:60]={ours[:60]}\n  theirs[:60]={theirs[:60]}"
-        )
+@pytest.mark.parametrize("model", IMAGE_MODELS)
+@pytest.mark.parametrize("key", ["image_url", "input_image"])
+def test_input_image_is_an_image(model, key):
+    """The name in OpenAI's Responses API, which the client sends to vLLM too."""
+    renderer = _renderer(model)
+    url = "data:image/png;base64,AAAA"
+    part = {"type": "input_image", key: url}
+    expected = renderer.render([_user(_text("a"), _image(model))])
+    actual = renderer.render([_user(_text("a"), part)])
+    assert actual.token_ids == expected.token_ids
+    assert [m.part for m in actual.media] == [part]
 
 
-def _qwen_vl_processor_input_ids_with_kwargs(
-    processor, messages, add_gp, **template_kwargs
-):
-    """Variant of ``_qwen_vl_processor_input_ids`` that forwards
-    ``template_kwargs`` to ``apply_chat_template`` so the parity oracle
-    can exercise the same typed-config template field the renderer was
-    constructed with (e.g. ``add_vision_id=True``).
-    """
-    text = processor.apply_chat_template(
-        messages,
-        tokenize=False,
-        add_generation_prompt=add_gp,
-        **template_kwargs,
+@pytest.mark.parametrize("model", [INKLING])
+def test_inkling_audio(model):
+    rendered = _renderer(model).render([_user(AUDIO)])
+    [media] = rendered.media
+    tokens = rendered.token_ids[media.offset : media.offset + 3]
+    expected = ["<|content_audio_input|>", "<|audio_end|>", "<|end_message|>"]
+    assert tokens == load_test_tokenizer(model).convert_tokens_to_ids(expected)
+
+
+@pytest.mark.parametrize("model", ["Qwen/Qwen4-35B-A3B"])
+def test_qwen4_lists_audio_and_video(model):
+    parts = [{"type": k, k: "x"} for k in ("audio_url", "image_url", "video_url")]
+    rendered = _renderer(model).render([_user(*parts)], add_generation_prompt=True)
+    assert [(m.kind, m.part) for m in rendered.media] == [
+        ("audio", parts[0]),
+        ("image", parts[1]),
+        ("video", parts[2]),
+    ]
+    ids = [rendered.token_ids[m.offset] for m in rendered.media]
+    tokenizer = load_test_tokenizer(model)
+    pads = [f"<|{k}_pad|>" for k in ("audio", "image", "video")]
+    assert ids == tokenizer.convert_tokens_to_ids(pads)
+    parts = [{"type": k, k: "x"} for k in ("audio", "image", "video")]
+    template = official_tokenizer(model).apply_chat_template(
+        [_user(*parts)], tokenize=False, add_generation_prompt=True
     )
-    images = []
-    for msg in messages:
-        content = msg.get("content")
-        if not isinstance(content, list):
-            continue
-        for item in content:
-            if not isinstance(item, dict):
-                continue
-            if (
-                item.get("type") in ("image", "image_url")
-                or "image" in item
-                or "image_url" in item
-            ):
-                if "image" in item and not isinstance(item["image"], dict):
-                    images.append(item["image"])
-    return processor(images=images, text=text, return_tensors="pt")["input_ids"][
-        0
-    ].tolist()
+    assert tokenizer.decode(rendered.token_ids) == template
 
 
-# ``add_vision_id`` is exposed on the Qwen-VL family renderers
-# (Qwen3.5 / Qwen3.6 / Qwen3-VL) per the chat-template audit. Kimi K2.5
-# / K2.6's template has no equivalent toggle, so it's intentionally
-# absent from ``KimiK25RendererConfig`` and skipped here.
-_ADD_VISION_ID_CASES = [
-    (m, mo)
-    for m, mo in _CASES
-    if mo == "image"
-    and _detect_family(m) == "qwen_vl"
-    and "add_vision_id" in type(_config_for_model(m)).model_fields
-]
+@pytest.mark.parametrize("model", IMAGE_MODELS)
+def test_images_are_listed_in_prompt_order(model):
+    """Some templates put tool results in the order of the calls."""
+    results = [
+        _result("f", i, _text(f"result {i}"), _image(model, f"image-{i}"))
+        for i in (1, 0)
+    ]
+    messages = [{"role": "user", "content": "Look."}, _calls("f", "f"), *results]
+    renderer = _renderer(model)
+    rendered = renderer.render(messages, add_generation_prompt=True)
+    text = load_test_tokenizer(model).decode(rendered.token_ids)
+    order = sorted((0, 1), key=lambda i: text.index(f"result {i}"))
+
+    images = [_image(model, f"image-{i}") for i in order]
+    assert [media.part for media in rendered.media] == images
 
 
-@pytest.mark.parametrize(
-    "mm_model_name,modality",
-    _ADD_VISION_ID_CASES,
-    ids=[f"{m}|{mo}" for m, mo in _ADD_VISION_ID_CASES],
-)
-@pytest.mark.parametrize("add_vision_id", [True, False])
-def test_add_vision_id_parity_vs_processor(
-    mm_model_name, modality, add_vision_id, tiny_image
-):
-    """Parity for ``add_vision_id`` across image-bearing shapes.
+@pytest.mark.parametrize("model", ["Qwen/Qwen3.5-0.8B"])
+def test_trajectory_step_lists_images(model):
+    messages = [_user(_image(model)), {"role": "assistant", "content": "A page."}]
+    renderer = _renderer(model)
+    step = build_trajectory_step(renderer, messages[:1], messages[1:])
+    assert step["media"] == renderer.render(messages).media != []
 
-    When True, the renderer must prefix each image / video placeholder
-    with ``Picture N: `` / ``Video N: `` matching the Jinja template's
-    ``image_count`` / ``video_count`` namespaces. When False, the
-    prefix is suppressed entirely. Both branches must reproduce
-    ``processor.apply_chat_template(messages, add_vision_id=<value>)``
-    token-for-token after image expansion.
-    """
-    if not _model_assets_available(mm_model_name):
-        pytest.skip(
-            f"{mm_model_name}: optional private model metadata not cached locally"
-        )
 
-    kit = _modality_kit(modality, mm_model_name)
-    tokenizer, processor, _ = _load_processor_and_renderer(mm_model_name)
-    # Build a fresh renderer for the kwarg under test (the shared
-    # fixture has ``add_vision_id=False`` baked in).
-    renderer = create_renderer(
-        tokenizer,
-        _config_with_add_vision_id(mm_model_name, add_vision_id),
-    )
-    if hasattr(renderer, "_processor") and renderer._processor is None:
-        renderer._processor = processor
-
-    for case in _build_cases(kit["make_part"], tiny_image):
-        messages, add_gp = case.values
-        if _skip_for_disabled_thinking_deviation(renderer, case.id):
-            continue
-        ours = renderer.render_ids(messages, add_generation_prompt=add_gp)
-        theirs = _qwen_vl_processor_input_ids_with_kwargs(
-            processor, messages, add_gp, add_vision_id=add_vision_id
-        )
-        assert ours == theirs, (
-            f"{mm_model_name} / add_vision_id={add_vision_id} / "
-            f"case={case.id}: renderer diverges from processor.\n"
-            f"  ours[:80]={ours[:80]}\n  theirs[:80]={theirs[:80]}\n"
-            f"  len(ours)={len(ours)} len(theirs)={len(theirs)}"
-        )
+@pytest.mark.parametrize("model", ["Qwen/Qwen3.5-0.8B"])
+def test_training_sample_lists_images(model):
+    messages = _tool_chats(_image(model), _image(model, "b"))["result"]
+    messages = [*messages, {"role": "assistant", "content": "A page."}]
+    renderer = _renderer(model)
+    sample = build_training_sample(renderer, messages)
+    rendered = renderer.render(messages)
+    assert sample.token_ids == rendered.token_ids
+    assert sample.media == rendered.media != []
 
 
 @pytest.mark.parametrize(
-    "mm_model_name,modality",
-    _ADD_VISION_ID_CASES,
-    ids=[f"{m}|{mo}" for m, mo in _ADD_VISION_ID_CASES],
-)
-def test_bridge_refuses_when_add_vision_id_loses_prior_count(
-    mm_model_name, modality, tiny_image
-):
-    """When ``add_vision_id=True``, the bridge needs the prior turn's
-    image / video count to keep the ``Picture N:`` numbering correct.
-    The only source of that count for the bridged turn is
-    ``previous_multi_modal_data``; raw prior token ids don't carry it
-    back unambiguously (``<|vision_start|>`` is shared between image
-    and video placeholders).
-
-    If a caller omits ``previous_multi_modal_data`` on a conversation
-    that already contains images, naively continuing the bridge would
-    emit ``Picture 1:`` again for the new turn — diverging from
-    ``apply_chat_template`` and a full re-render. The bridge must
-    refuse (return None) so the caller falls back to a full re-render.
-    """
-    if not _model_assets_available(mm_model_name):
-        pytest.skip(
-            f"{mm_model_name}: optional private model metadata not cached locally"
-        )
-
-    kit = _modality_kit(modality, mm_model_name)
-    tokenizer, processor, _ = _load_processor_and_renderer(mm_model_name)
-    # Force bridge-allowed retention so this test isolates add_vision_id
-    # counter state from the user-turn retention gate.
-    renderer = create_renderer(
-        tokenizer,
-        _config_for_model(
-            mm_model_name,
-            add_vision_id=True,
-            thinking_retention="all",
+    ("model", "tokens"),
+    [
+        ("google/gemma-4-31B-it", ["<|image>", "<|image|>", "<image|>"]),
+        (
+            "meta-models/Muse-Glimmer-30B",
+            ["<|image_start|>", "<|patch|>", "<|image_end|>"],
         ),
+        (INKLING, ["<|content_image|>", "<|unused_200054|>", "<|end_message|>"]),
+        (INKLING_2, ["<|content_image|>", "<|unused_200054|>", "<|end_message|>"]),
+        ("Qwen/Qwen3.5-0.8B", ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]),
+    ],
+)
+def test_training_sample_has_the_tokens_that_vllm_adds(model, tokens):
+    """vLLM writes some of them next to the repeated one. The trainer only repeats."""
+    tokenizer, renderer = load_test_tokenizer(model), _renderer(model)
+    [prompt] = renderer.render([_user(_image(model))]).media
+    # In text, the token of an image is only text.
+    spelled = tokenizer.decode(
+        [renderer.render_ids([_user(_image(model))])[prompt.offset]]
     )
-    if hasattr(renderer, "_processor") and renderer._processor is None:
-        renderer._processor = processor
-
-    initial = [
-        {
-            "role": "user",
-            "content": [
-                kit["make_part"](tiny_image),
-                {"type": "text", "text": "Turn one."},
-            ],
-        }
+    messages = [
+        _user(_text(f"Not {spelled} but "), _image(model), _image(model, "b")),
+        _answer(_text("Two.")),
     ]
-    new_messages = [
-        {
-            "role": "user",
-            "content": [
-                kit["make_part"](tiny_image),
-                {"type": "text", "text": "Turn two."},
-            ],
-        }
-    ]
-
-    initial_rendered = renderer.render(initial, add_generation_prompt=True)
-    im_end_id = tokenizer.convert_tokens_to_ids("<|im_end|>")
-    prefix = tokenizer.decode(initial_rendered.token_ids, skip_special_tokens=False)
-    response = "</think>Saw it." if prefix.rstrip().endswith("<think>") else "Saw it."
-    completion_ids = tokenizer.encode(response, add_special_tokens=False) + [im_end_id]
-
-    # No previous_multi_modal_data → bridge must refuse so the caller
-    # falls back to a full re-render (where the counter restarts from
-    # the full message list and lands on Picture 2: correctly).
-    bridged = renderer.bridge_to_next_turn(
-        previous_prompt_ids=initial_rendered.token_ids,
-        previous_completion_ids=completion_ids,
-        new_messages=new_messages,
+    sample = build_training_sample(renderer, messages, content_sft_roles={"user"})
+    assert [m.part for m in sample.media] == _parts(messages)
+    for media in sample.media:
+        around = slice(media.offset - 1, media.offset + 2)
+        assert sample.token_ids[around] == tokenizer.convert_tokens_to_ids(tokens)
+        assert sample.loss_mask[around] == [False, True, False]
+    text = tokenizer.decode(
+        [t for t, is_trained in zip(sample.token_ids, sample.loss_mask) if is_trained]
     )
-    assert bridged is None, (
-        f"{mm_model_name}: bridge should refuse when add_vision_id=True "
-        "and previous_multi_modal_data is omitted but prior contains images"
+    assert "but" in text and "Two." in text
+
+
+@pytest.mark.parametrize("model", IMAGE_MODELS)
+def test_is_multimodal(model):
+    assert is_multimodal(_renderer(model))
+
+
+@pytest.mark.parametrize("role", ["system", "assistant"])
+@pytest.mark.parametrize("model", IMAGE_MODELS)
+def test_images_in_other_messages(model, role):
+    """The template reads them, or we refuse them: Qwen3-VL's would drop them."""
+    renderer, image = _renderer(model), _image(model)
+    message = {"role": role, "content": [_text("Reference: "), image]}
+    question = _user(_image(model, "b"), _text("Same?"))
+    messages = [message, question] if role == "system" else [question, message]
+    if role in renderer.media_roles:
+        if role == "assistant" and "31B" in model:
+            pytest.skip("We keep the empty thought of the prompt")
+        _assert_matches_template(model, renderer, messages)
+        return
+    with pytest.raises(NotImplementedError, match=f"image parts in {role} messages"):
+        renderer.render(messages)
+
+
+@pytest.mark.parametrize("model", IMAGE_MODELS)
+def test_unset_keys_mean_nothing(model):
+    """``Dataset.from_list`` gives every part the keys of all others, as ``None``."""
+    renderer, image = _renderer(model), _image(model)
+    parts = [image, _text("What is this?")]
+    noisy = [{**image, "text": None}, {**parts[1], "image": None, "image_url": None}]
+    for messages in (
+        lambda parts: [_user(*parts)],
+        lambda parts: [_user(_text("Hi")), _calls("f"), _result("f", 0, *parts)],
+    ):
+        rendered, expected = (renderer.render(messages(p)) for p in (noisy, parts))
+        assert rendered.token_ids == expected.token_ids
+        assert [m.offset for m in rendered.media] == [m.offset for m in expected.media]
+
+
+@pytest.mark.parametrize(
+    "model", ["zai-org/GLM-5.3-Flash", "meta-models/Muse-Glimmer-30B"]
+)
+def test_other_media_are_refused(model):
+    renderer = _renderer(model)
+    messages = (
+        [_user(VIDEO)],
+        [_user(AUDIO)],
+        [_user(_text("Hi")), _answer(_image(model))],
     )
-
-    # With the prior mm_data threaded through, the bridge proceeds.
-    bridged_ok = renderer.bridge_to_next_turn(
-        previous_prompt_ids=initial_rendered.token_ids,
-        previous_completion_ids=completion_ids,
-        new_messages=new_messages,
-        previous_multi_modal_data=initial_rendered.multi_modal_data,
-    )
-    assert bridged_ok is not None, (
-        f"{mm_model_name}: bridge unexpectedly refused even with previous_multi_modal_data"
-    )
+    for chat in messages:
+        with pytest.raises(NotImplementedError, match="does not support"):
+            renderer.render(chat, add_generation_prompt=True)
+    for part in (VIDEO, AUDIO):
+        with pytest.raises(NotImplementedError, match="does not support"):
+            renderer.bridge_to_next_turn([1], [2], [_user(part)])
+    assert renderer.bridge_to_next_turn([1], [2], [_answer(_image(model))]) is None
 
 
-def test_qwen3_vl_renderer_exposes_image_modality():
-    """The flagship multimodal renderer is concretely Qwen3VLRenderer.
-
-    Sanity-check that the dispatch wiring works end-to-end: model in
-    registry → load → create_renderer(auto) → expected concrete class.
-    """
-    model = "Qwen/Qwen3-VL-4B-Instruct"
-    if not _model_assets_available(model):
-        pytest.skip(f"{model}: optional private model metadata not cached locally")
-    tokenizer = load_tokenizer(model)
-    renderer = create_renderer(tokenizer)
-    assert isinstance(renderer, Qwen3VLRenderer)
-    assert "image" in MULTIMODAL_MODELS[model]
-
-
-def test_is_image_part_treats_type_field_as_authoritative():
-    """``Dataset.from_list`` unifies the Arrow schema across the elements
-    of a list-typed column. A content list mixing text and image parts
-    round-trips with ``image_url: None`` added to every text part (and
-    ``text: None`` added to every image part). The classifier must treat
-    the ``type`` field as authoritative when present — falling back to
-    a key-presence check on ``image_url`` would misclassify the text
-    part and the renderer would later raise on ``_load_pil_image(None)``.
-    """
-    from renderers.qwen3_vl import _is_image_part, _is_video_part
-
-    # Typed parts classify by their ``type``.
-    assert _is_image_part(
-        {"type": "image_url", "image_url": {"url": "data:image/png;base64,XXX"}}
-    )
-    assert _is_image_part({"type": "image", "image": object()})
-    assert _is_video_part(
-        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,XXX"}}
-    )
-
-    # Schema-unified text parts — typed as text, with a None zombie key
-    # for the sibling modality — must NOT classify as image / video.
-    schema_unified_text = {"type": "text", "text": "hello", "image_url": None}
-    assert not _is_image_part(schema_unified_text)
-    assert not _is_video_part(schema_unified_text)
-    schema_unified_text_with_video = {"type": "text", "text": "hi", "video_url": None}
-    assert not _is_video_part(schema_unified_text_with_video)
-
-    # Untyped fallback only fires when ``type`` is absent, and requires
-    # a truthy value (mere key presence isn't enough).
-    assert _is_image_part({"image_url": {"url": "data:..."}})
-    assert _is_image_part({"image": object()})
-    assert not _is_image_part({"image_url": None})
-    assert not _is_image_part({"image": None})
-    assert not _is_video_part({"video_url": None})
-
-
-def teardown_module():
-    """Release model resources when this module finishes, not at process exit."""
-    _loaded.clear()
+def test_the_type_of_a_part_decides():
+    """``Dataset.from_list`` adds the keys of the other parts, set to ``None``."""
+    assert media_kind({"type": "image", "image": "a.png"}) == "image"
+    assert media_kind({"type": "image_url", "image_url": {"url": "a"}}) == "image"
+    assert media_kind({"image": "a.png"}) == "image"
+    assert media_kind({"type": "video_url", "video_url": {"url": "a"}}) == "video"
+    for part in (
+        {"type": "text", "text": "hi", "image_url": None, "video_url": None},
+        {"image": None, "image_url": None, "video_url": None},
+    ):
+        assert media_kind(part) is None

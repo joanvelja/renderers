@@ -20,17 +20,15 @@ from typing import Any
 
 from renderers.base import (
     Message,
-    MultiModalData,
     ParsedResponse,
     RenderedTokens,
     Tokenizer,
     ToolSpec,
     extract_message_tool_names,
-    load_json,
     message_reasoning,
-    reject_assistant_in_extension,
     resolve_thinking_retention,
     should_rerender_for_thinking_retention,
+    name_and_arguments,
 )
 from renderers.configs import (
     GLM5RendererConfig,
@@ -39,7 +37,7 @@ from renderers.configs import (
     GLM53RendererConfig,
 )
 from renderers.parsing import parse_glm
-from renderers.qwen3_vl import IMAGE_TYPES
+from renderers.media import is_image_part, text_of
 from renderers.stream import TokenRenderer, TokenStream
 
 _TOOLS_HEADER = (
@@ -69,13 +67,13 @@ def _is_list_of_outputs(content: Any) -> bool:
     )
 
 
-def _tool_contents(content: Any) -> list[Any]:
-    if _is_list_of_outputs(content):
-        return [
-            entry.get("output") if isinstance(entry, dict) else None
-            for entry in content
-        ]
-    return [content]
+def _is_tool_reference(content: Any) -> bool:
+    return (
+        isinstance(content, list)
+        and bool(content)
+        and isinstance(content[0], dict)
+        and content[0].get("type") == "tool_reference"
+    )
 
 
 class GLM5Renderer(TokenRenderer):
@@ -86,14 +84,12 @@ class GLM5Renderer(TokenRenderer):
         """Whether full renders preserve completed conversation prefixes."""
         # GLM-5.1 also changes empty thinking wrappers across user boundaries.
         return not self.config.clear_thinking and not (
-            self.empty_think_on_last_assistant and self.config.enable_thinking
+            self.keeps_empty_reasoning and self.config.enable_thinking
         )
 
-    # GLM-5.1 flips this on: even when the most-recent assistant has no
-    # reasoning content, the template wraps it with ``<think></think>``
-    # instead of just emitting ``</think>`` as a separator. Subclassed in
-    # GLM51Renderer; GLM-5 proper keeps this off.
-    empty_think_on_last_assistant: bool = False
+    # Whether the template writes empty reasoning as ``<think></think>``, and not
+    # just ``</think>`` as if there were none.
+    keeps_empty_reasoning: bool = False
     # Whether the template strips the reasoning.
     trim_reasoning: bool = True
 
@@ -138,29 +134,13 @@ class GLM5Renderer(TokenRenderer):
         self._arg_value = self._token_id("<arg_value>")
         self._arg_value_end = self._token_id("</arg_value>")
 
-    @staticmethod
-    def _visible_text(content: Any) -> str:
-        if content is None:
-            return "None"
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            parts: list[str] = []
-            for item in content:
-                if isinstance(item, str):
-                    parts.append(item)
-                elif isinstance(item, dict) and item.get("type") == "text":
-                    parts.append(item.get("text", ""))
-            return "".join(parts)
-        return str(content)
-
     def _emit_preamble(self, out: TokenStream) -> None:
         """Emit what a version of the template puts right after ``[gMASK]<sop>``."""
 
     def _emit_body(self, out: TokenStream, content: Any, msg_idx: int) -> None:
         """Emit a system, user or tool message body. Renderers for models that
         read images in the conversation override this to place the media."""
-        out.text(self._visible_text(content), msg_idx, is_content=True)
+        out.text(text_of(content), msg_idx, is_content=True)
 
     def _emit_tool_body(
         self, out: TokenStream, content: Any, msg_idx: int, *, tools
@@ -187,16 +167,13 @@ class GLM5Renderer(TokenRenderer):
         """
         return json.dumps(tool, ensure_ascii=False)
 
-    def render(
+    def _render_messages(
         self,
         messages: list[Message],
         *,
         tools: list[ToolSpec] | None = None,
         add_generation_prompt: bool = False,
     ) -> RenderedTokens:
-        if not messages:
-            raise ValueError("No messages provided.")
-
         out = TokenStream(self._tokenizer)
 
         # ── Prefix ──────────────────────────────────────────────────
@@ -225,7 +202,7 @@ class GLM5Renderer(TokenRenderer):
         # ── Iterate messages ────────────────────────────────────────
         for i, msg in enumerate(messages):
             role = msg["role"]
-            content = self._visible_text(msg.get("content", ""))
+            content = text_of(msg["content"])
 
             # A user/tool role marker that closes generation belongs to
             # the preceding assistant's sampled output, not the next body.
@@ -255,7 +232,7 @@ class GLM5Renderer(TokenRenderer):
             elif role == "assistant":
                 self._render_assistant(
                     out,
-                    msg,
+                    messages,
                     i,
                     content,
                     last_ui,
@@ -354,22 +331,14 @@ class GLM5Renderer(TokenRenderer):
     def get_stop_token_ids(self) -> list[int]:
         return [self._endoftext, self._user, self._observation]
 
-    def bridge_to_next_turn(
+    def _bridge(
         self,
         previous_prompt_ids: list[int],
         previous_completion_ids: list[int],
         new_messages: list[Message],
         *,
         tools: list[ToolSpec] | None = None,
-        previous_multi_modal_data: MultiModalData | None = None,
     ) -> RenderedTokens | None:
-        if (
-            not previous_prompt_ids
-            or not new_messages
-            or reject_assistant_in_extension(new_messages)
-        ):
-            return None
-
         boundary = self.parse_response(
             previous_completion_ids, prompt_ids=previous_prompt_ids, tools=tools
         )
@@ -388,24 +357,15 @@ class GLM5Renderer(TokenRenderer):
         # next turn's role marker appears, OR the model emits <|endoftext|>.
         # vLLM includes these in ``stop_token_ids`` so a clean stop leaves
         # one of {endoftext, user, observation} at the tail of
-        # previous_completion_ids. Truncation means none is there yet.
+        # previous_completion_ids. A truncated turn has none, and needs none:
+        # the marker of the next message ends it, as in the template.
         previous_ids = list(previous_prompt_ids) + list(previous_completion_ids)
-        stop_ids = {self._endoftext, self._user, self._observation}
-        if (
-            not previous_ids[len(previous_prompt_ids) :]
-            or previous_ids[-1] not in stop_ids
-        ):
-            # Truncation: synthesise <|endoftext|> as the canonical turn end.
-            previous_ids.append(self._endoftext)
-
         last_prev = previous_ids[-1]
 
-        out = TokenStream(self._tokenizer, previous_ids, previous_multi_modal_data)
+        out = TokenStream(self._tokenizer, previous_ids)
 
-        # The opener-token of the first new_message may also serve as
-        # the close of the previous assistant turn (when the model
-        # failed to sample the stop token itself and the bridge has to
-        # synthesize the boundary above). Unlike :meth:`render`, the
+        # The opener-token of the first new_message also ends the previous
+        # assistant turn if the model was cut off. Unlike :meth:`render`, the
         # bridge emits these with ``is_sampled=False, is_content=False``
         # — they are template scaffolding for the *next* step's prompt,
         # not tokens the model produced *in this* step. The RL loss
@@ -458,79 +418,47 @@ class GLM5Renderer(TokenRenderer):
 
         return out.rendered(new_messages)
 
+    def _missing_reasoning(
+        self, messages: list[Message], index: int, last_user_index: int
+    ) -> str | None:
+        """What the template takes as the reasoning of a message without any."""
+        return None
+
     def _render_assistant(
         self,
         out: TokenStream,
-        msg,
+        messages: list[Message],
         msg_idx,
         content,
         last_user_index,
     ):
-        reasoning_content = ""
+        msg = messages[msg_idx]
         if isinstance(given := message_reasoning(msg), str):
-            reasoning_content = given
+            reasoning = given
         elif "</think>" in content:
             before, *_, after = content.split("</think>")
-            reasoning_content = before.split("<think>")[-1]
+            reasoning = before.split("<think>")[-1]
             content = after
             if self.trim_reasoning:
-                reasoning_content = reasoning_content.strip("\n")
+                reasoning = reasoning.strip("\n")
                 content = content.lstrip("\n")
+        else:
+            reasoning = self._missing_reasoning(messages, msg_idx, last_user_index)
+        if not self.keeps_empty_reasoning:
+            reasoning = reasoning or None
 
-        # ``<|assistant|>`` is template-injected: the chat template emits
-        # it as the generation prompt at inference, and the model never
-        # samples it. Same for the ``<think>`` open / standalone
-        # ``</think>`` separator that the template wraps around the
-        # assistant body — see the per-branch comments below.
-        #
-        # Invariant on assistant tokens: ``is_content == sampled_mask``.
-        # Every scaffold token here gets ``is_sampled=False/is_content=False``;
-        # every model-sampled emit gets both True.
+        # The generation prompt has ``<|assistant|><think>``, or ``</think>`` if
+        # thinking is off, so the model samples neither. By default the template
+        # keeps the reasoning only after the last user message.
         out.special(self._assistant, msg_idx)
-
-        # Chat-template default: keep ``<think>`` only on the in-flight cycle
-        # (post-last-user). Past-cycle assistants drop their reasoning.
-        # ``clear_thinking=False`` mirrors
-        # the template's per-call ``clear_thinking is defined and not
-        # clear_thinking`` gate: a chat_template_kwarg surface for the
-        # same behaviour, gated explicitly by the caller per render.
-        include_thinking = (
-            msg_idx > last_user_index or not self.config.clear_thinking
-        ) and reasoning_content
-
-        if include_thinking:
-            # ``<think>`` matches the gen-prompt's trailing token at
-            # inference (gen prompt = ``<|assistant|><think>``), so it's
-            # template-injected scaffolding. The reasoning text and the
-            # closing ``</think>`` are what the model actually samples.
+        keeps_reasoning = msg_idx > last_user_index or not self.config.clear_thinking
+        if keeps_reasoning and reasoning is not None:
             out.special(self._think, msg_idx)
             if self.trim_reasoning:
-                reasoning_content = reasoning_content.strip()
-            out.text(reasoning_content, msg_idx, is_sampled=True, is_content=True)
-            out.special(self._think_end, msg_idx, is_sampled=True, is_content=True)
-        elif (
-            self.empty_think_on_last_assistant
-            and msg_idx > last_user_index
-            and self.config.enable_thinking
-        ):
-            # GLM-5.1: wrap the last assistant with an empty <think></think>
-            # even without reasoning, matching the Jinja template. With
-            # ``enable_thinking=True`` the gen prompt already includes
-            # ``<think>``; the model then samples ``</think>`` to close an
-            # empty think block. So ``<think>`` is scaffolding,
-            # ``</think>`` is sampled.
-            #
-            # When ``enable_thinking=False`` the GLM-5.1 template skips
-            # the opening ``<think>`` for the most-recent assistant too
-            # — it emits only the lone ``</think>`` separator (and the
-            # gen prompt likewise switches to ``</think>``). Fall
-            # through to the else branch below so we match.
-            out.special(self._think, msg_idx)
+                reasoning = reasoning.strip()
+            out.text(reasoning, msg_idx, is_sampled=True, is_content=True)
             out.special(self._think_end, msg_idx, is_sampled=True, is_content=True)
         else:
-            # Lone ``</think>`` separator the template injects when no
-            # reasoning is rendered (historical assistants, GLM-5 default
-            # with no thinking). Not sampled.
             out.special(self._think_end, msg_idx)
 
         if content.strip():
@@ -541,43 +469,29 @@ class GLM5Renderer(TokenRenderer):
         # are True across the entire tool-call span.
         tool_calls = msg.get("tool_calls") or []
         for tc in tool_calls:
-            func = tc.get("function") or tc
-            name = func.get("name", "")
-            arguments = func.get("arguments", {})
+            name, arguments = name_and_arguments(tc)
 
             out.special(self._tool_call_tok, msg_idx, is_sampled=True, is_content=True)
             out.text(name, msg_idx, is_sampled=True, is_content=True)
-            # OpenAI canonical form: arguments is a JSON string. Parse it so the
-            # per-argument rendering below still works.
-            if isinstance(arguments, str):
-                try:
-                    arguments = load_json(arguments)
-                except ValueError:
-                    arguments = {}
-            if isinstance(arguments, dict):
-                for arg_name, arg_value in arguments.items():
-                    out.special(
-                        self._arg_key, msg_idx, is_sampled=True, is_content=True
+            for arg_name, arg_value in arguments.items():
+                out.special(self._arg_key, msg_idx, is_sampled=True, is_content=True)
+                out.text(arg_name, msg_idx, is_sampled=True, is_content=True)
+                out.special(
+                    self._arg_key_end, msg_idx, is_sampled=True, is_content=True
+                )
+                out.special(self._arg_value, msg_idx, is_sampled=True, is_content=True)
+                if isinstance(arg_value, str):
+                    out.text(arg_value, msg_idx, is_sampled=True, is_content=True)
+                else:
+                    out.text(
+                        json.dumps(arg_value, ensure_ascii=False),
+                        msg_idx,
+                        is_sampled=True,
+                        is_content=True,
                     )
-                    out.text(arg_name, msg_idx, is_sampled=True, is_content=True)
-                    out.special(
-                        self._arg_key_end, msg_idx, is_sampled=True, is_content=True
-                    )
-                    out.special(
-                        self._arg_value, msg_idx, is_sampled=True, is_content=True
-                    )
-                    if isinstance(arg_value, str):
-                        out.text(arg_value, msg_idx, is_sampled=True, is_content=True)
-                    else:
-                        out.text(
-                            json.dumps(arg_value, ensure_ascii=False),
-                            msg_idx,
-                            is_sampled=True,
-                            is_content=True,
-                        )
-                    out.special(
-                        self._arg_value_end, msg_idx, is_sampled=True, is_content=True
-                    )
+                out.special(
+                    self._arg_value_end, msg_idx, is_sampled=True, is_content=True
+                )
             out.special(
                 self._tool_call_end_tok, msg_idx, is_sampled=True, is_content=True
             )
@@ -623,9 +537,9 @@ class GLM51Renderer(GLM5Renderer):
 
     Diverges from GLM-5 in three places:
 
-    - The most-recent assistant turn is wrapped with an empty
-      ``<think></think>`` block even when no ``reasoning_content`` is
-      supplied. Historical assistants collapse to just ``</think>``.
+    - A message with empty reasoning has ``<think></think>``. So does one
+      without reasoning after the last user message, and earlier if another
+      message of the same turn has some.
     - Tool specs are unwrapped before serialisation: if the caller
       passes the OpenAI ``{"type":"function","function":{…}}`` envelope,
       only the inner ``function`` payload is rendered (minus
@@ -633,9 +547,22 @@ class GLM51Renderer(GLM5Renderer):
     - Whitespace around the reasoning is kept.
     """
 
-    empty_think_on_last_assistant = True
+    keeps_empty_reasoning = True
     trim_reasoning = False
     _config_cls = GLM51RendererConfig
+
+    def _missing_reasoning(
+        self, messages: list[Message], index: int, last_user_index: int
+    ) -> str | None:
+        if index > last_user_index:
+            return "" if self.config.enable_thinking else None
+        users = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+        start = max((i for i in users if i < index), default=None)
+        if start is None:
+            return None
+        turn = messages[start : next(i for i in users if i > index)]
+        reasoned = any(isinstance(message_reasoning(m), str) for m in turn)
+        return "" if reasoned else None
 
     @staticmethod
     def _format_tool_spec(tool: ToolSpec) -> str:
@@ -653,12 +580,6 @@ class GLM53Renderer(GLM5Renderer):
     """
 
     _config_cls = GLM53RendererConfig
-
-    @staticmethod
-    def _visible_text(content: Any) -> str:
-        # The GLM-5.3 template omits ``None`` content instead of rendering
-        # Python's string representation (notably tool-call-only assistants).
-        return "" if content is None else GLM5Renderer._visible_text(content)
 
     def __init__(
         self,
@@ -685,15 +606,26 @@ class GLM53Renderer(GLM5Renderer):
             if not (tool.get("function") or tool).get("defer_loading")
         ]
 
+    def _set_parts(self, message: Message, content: list[Any]) -> None:
+        is_result = message.get("role") == "tool"
+        if is_result and _is_list_of_outputs(content):
+            entries = [entry if isinstance(entry, dict) else {} for entry in content]
+            message["content"] = [
+                {**entry, "output": self._read_output(entry.get("output"))}
+                for entry in entries
+            ]
+        elif not (is_result and _is_tool_reference(content)):
+            super()._set_parts(message, content)
+
+    def _read_output(self, output: Any) -> Any:
+        if isinstance(output, list) and not _is_tool_reference(output):
+            return self._read_parts("tool", output)[0]
+        return "" if output is None else output
+
     def _emit_tool_body(
         self, out: TokenStream, content: Any, msg_idx: int, *, tools
     ) -> None:
-        if (
-            isinstance(content, list)
-            and content
-            and isinstance(content[0], dict)
-            and content[0].get("type") == "tool_reference"
-        ):
+        if _is_tool_reference(content):
             if not tools:
                 raise ValueError("Tool references require tool specifications")
             text = "<tools>\n"
@@ -730,8 +662,7 @@ class GLM53Renderer(GLM5Renderer):
             content = messages[i].get("content")
             if _is_list_of_outputs(content):
                 for entry in content:
-                    entry = entry if isinstance(entry, dict) else {}
-                    results.append((i, identifier(entry), entry.get("output")))
+                    results.append((i, identifier(entry), entry["output"]))
             else:
                 results.append((i, identifier(messages[i]), content))
 
@@ -757,7 +688,7 @@ class GLM53Renderer(GLM5Renderer):
     # the previous assistant message should pass its tool-call IDs.
     supports_previous_tool_call_ids = True
 
-    def bridge_to_next_turn(
+    def _bridge(
         self,
         previous_prompt_ids: list[int],
         previous_completion_ids: list[int],
@@ -765,7 +696,6 @@ class GLM53Renderer(GLM5Renderer):
         *,
         tools: list[ToolSpec] | None = None,
         previous_tool_call_ids: Sequence[str] | None = None,
-        previous_multi_modal_data: MultiModalData | None = None,
     ) -> RenderedTokens | None:
         """``previous_tool_call_ids`` are the IDs of the previous assistant
         message's tool calls, in order. The template puts the tool results that
@@ -799,12 +729,11 @@ class GLM53Renderer(GLM5Renderer):
         ):
             # Media of reordered results would have to be reordered with them.
             return None
-        bridged = super().bridge_to_next_turn(
+        bridged = super()._bridge(
             previous_prompt_ids,
             previous_completion_ids,
             [new_messages[i] for i in order],
             tools=tools,
-            previous_multi_modal_data=previous_multi_modal_data,
         )
         if bridged is None or not reordered:
             return bridged
@@ -824,11 +753,12 @@ class GLM53Renderer(GLM5Renderer):
     def _render_assistant(
         self,
         out: TokenStream,
-        msg,
+        messages: list[Message],
         msg_idx,
         content,
         last_user_index,
     ):
+        msg = messages[msg_idx]
         reasoning_content = ""
         has_reasoning = False
         if isinstance(given := message_reasoning(msg), str):
@@ -854,17 +784,9 @@ class GLM53Renderer(GLM5Renderer):
 
     def _render_tool_calls(self, out: TokenStream, msg, msg_idx) -> None:
         for tc in msg.get("tool_calls") or []:
-            func = tc.get("function") or tc
-            arguments = func.get("arguments", {})
-            if isinstance(arguments, str):
-                try:
-                    arguments = load_json(arguments)
-                except ValueError:
-                    arguments = {}
-            if not isinstance(arguments, dict):
-                arguments = {}
+            name, arguments = name_and_arguments(tc)
             out.special(self._tool_call_tok, msg_idx, is_sampled=True, is_content=True)
-            out.text(func.get("name", ""), msg_idx, is_sampled=True, is_content=True)
+            out.text(name, msg_idx, is_sampled=True, is_content=True)
             for arg_name, arg_value in arguments.items():
                 out.special(self._arg_key, msg_idx, is_sampled=True, is_content=True)
                 out.text(arg_name, msg_idx, is_sampled=True, is_content=True)
@@ -888,26 +810,16 @@ class GLM53Renderer(GLM5Renderer):
             )
 
 
-_UNSUPPORTED_MEDIA_TYPES = ("video", "video_url", "audio", "audio_url", "input_audio")
-
-
 class GLM53FlashRenderer(GLM53Renderer):
     """Deterministic message → token renderer for GLM-5.3 Flash.
 
     GLM-5.3 Flash shares GLM-5.3's text template and adds images: the template
     renders each image part of a system, user or tool message as
-    ``<|begin_of_image|><|image|><|end_of_image|>``.
-
-    Renders the logical prompt (``process_multimodal=False``): one ``<|image|>``
-    per image, which the inference engine expands to the image's token count
-    from the raw image. Rendering with expanded placeholders and processed
-    pixels (``process_multimodal=True``) is not implemented yet. Video and
-    audio are not supported.
+    ``<|begin_of_image|><|image|><|end_of_image|>``. Video and audio are not
+    supported.
     """
 
     _config_cls = GLM53FlashRendererConfig
-    is_multimodal = True
-    supports_process_multimodal = True
 
     def __init__(
         self,
@@ -919,63 +831,12 @@ class GLM53FlashRenderer(GLM53Renderer):
         self._image = self._token_id("<|image|>")
         self._end_of_image = self._token_id("<|end_of_image|>")
 
+    media_kinds = ("image",)
+    media_roles = ("system", "user", "tool")
+
     @property
     def mm_token_type_id_map(self) -> dict[int, int]:
         return {self._image: 1}
-
-    @staticmethod
-    def _validate_media(messages: list[Message], *, process_multimodal: bool) -> None:
-        for message in messages:
-            contents = (
-                _tool_contents(message.get("content"))
-                if message.get("role") == "tool"
-                else [message.get("content")]
-            )
-            for content in contents:
-                if not isinstance(content, list):
-                    continue
-                for item in content:
-                    GLM53FlashRenderer._validate_media_part(
-                        item,
-                        role=message.get("role"),
-                        process_multimodal=process_multimodal,
-                    )
-
-    @staticmethod
-    def _validate_media_part(
-        item: Any, *, role: str | None, process_multimodal: bool
-    ) -> None:
-        if not isinstance(item, dict):
-            return
-        kind = item.get("type")
-        if kind in _UNSUPPORTED_MEDIA_TYPES:
-            raise NotImplementedError(
-                f"GLM53FlashRenderer does not support {kind!r} content"
-            )
-        if kind in IMAGE_TYPES:
-            if role not in ("system", "user", "tool"):
-                raise NotImplementedError(
-                    f"GLM53FlashRenderer does not support images in {role!r} messages"
-                )
-            if process_multimodal:
-                raise NotImplementedError(
-                    "GLM53FlashRenderer renders images only with "
-                    "process_multimodal=False (one placeholder per image)"
-                )
-
-    def messages_in_prompt_order(self, messages: list[Message]) -> list[Message]:
-        """Order raw-media inputs like the full render's tool-result blocks."""
-        self._validate_media(messages, process_multimodal=False)
-        ordered: list[Message] = []
-        for i, message in enumerate(messages):
-            if message.get("role") != "tool":
-                ordered.append(message)
-            elif i == 0 or messages[i - 1].get("role") != "tool":
-                for j, content in self._tool_results(messages, i):
-                    result = messages[j].copy()
-                    result["content"] = content
-                    ordered.append(result)
-        return ordered
 
     def _emit_body(self, out: TokenStream, content: Any, msg_idx: int) -> None:
         if not isinstance(content, list):
@@ -983,54 +844,16 @@ class GLM53FlashRenderer(GLM53Renderer):
             return
         # Consecutive text parts are joined before encoding, as the template does.
         text = ""
-        for item in content:
-            if isinstance(item, str):
-                text += item
-            elif not isinstance(item, dict):
+        for part in content:
+            if not is_image_part(part):
+                text += part["text"]
                 continue
-            elif item.get("type") == "text":
-                text += item.get("text", "")
-            elif item.get("type") in IMAGE_TYPES:
-                out.text(text, msg_idx, is_content=True)
-                text = ""
-                # The placeholder stands for caller-provided image data (body
-                # content); the markers around it are template scaffolding.
-                out.special(self._begin_of_image, msg_idx)
-                out.special(self._image, msg_idx, is_content=True)
-                out.add_placeholder("image", item)
-                out.special(self._end_of_image, msg_idx)
+            out.text(text, msg_idx, is_content=True)
+            text = ""
+            # The placeholder stands for caller-provided image data (body
+            # content); the markers around it are template scaffolding.
+            out.special(self._begin_of_image, msg_idx)
+            out.special(self._image, msg_idx, is_content=True)
+            out.add_media("image", part)
+            out.special(self._end_of_image, msg_idx)
         out.text(text, msg_idx, is_content=True)
-
-    def render(
-        self,
-        messages: list[Message],
-        *,
-        tools: list[ToolSpec] | None = None,
-        add_generation_prompt: bool = False,
-        process_multimodal: bool = True,
-    ) -> RenderedTokens:
-        self._validate_media(messages, process_multimodal=process_multimodal)
-        return super().render(
-            messages, tools=tools, add_generation_prompt=add_generation_prompt
-        )
-
-    def bridge_to_next_turn(
-        self,
-        previous_prompt_ids: list[int],
-        previous_completion_ids: list[int],
-        new_messages: list[Message],
-        *,
-        tools: list[ToolSpec] | None = None,
-        previous_tool_call_ids: Sequence[str] | None = None,
-        previous_multi_modal_data: MultiModalData | None = None,
-        process_multimodal: bool = True,
-    ) -> RenderedTokens | None:
-        self._validate_media(new_messages, process_multimodal=process_multimodal)
-        return super().bridge_to_next_turn(
-            previous_prompt_ids,
-            previous_completion_ids,
-            new_messages,
-            tools=tools,
-            previous_tool_call_ids=previous_tool_call_ids,
-            previous_multi_modal_data=previous_multi_modal_data,
-        )

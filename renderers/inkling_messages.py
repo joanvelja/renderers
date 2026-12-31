@@ -53,11 +53,15 @@ _PART_KINDS = {
 
 
 class InklingMessageRenderer(TokenRenderer):
-    """Renders messages; subclasses add processed media, bridging and parsing."""
+    """Renders messages with images; subclasses add bridging and parsing."""
+
+    content_format = None
+    supports_previous_tool_call_ids = True
+    names_tool_results = True
 
     is_prefix_stable = True
-    is_multimodal = True
-    supports_process_multimodal = True
+
+    media_kinds = ("image",)
 
     # Whether the generation prompt holds the first token of the assistant's turn.
     _prompt_opens_turn: bool
@@ -76,8 +80,10 @@ class InklingMessageRenderer(TokenRenderer):
         self._xml = self._token_id("<|content_xml|>")
         self._tool_json = self._token_id("<|content_invoke_tool_json|>")
         self._tool_text = self._token_id("<|content_invoke_tool_text|>")
-        self._content_image = self._token_id("<|content_image|>")
         self._image_pad = self._token_id("<|unused_200054|>")
+        # An image or clip is only this marker. vLLM looks for it and adds the
+        # placeholders after it. The model's own template has one placeholder there.
+        self._media_markers = {"image": self._token_id("<|content_image|>")}
         self._end_message = self._token_id("<|end_message|>")
         self._end_sampling = self._token_id("<|content_model_end_sampling|>")
         self._text_kinds = {
@@ -89,16 +95,17 @@ class InklingMessageRenderer(TokenRenderer):
 
     @property
     def mm_token_type_id_map(self) -> dict[int, int]:
-        """The tokens of an image. With ``process_multimodal=False`` only the
-        first one is in the prompt, and vLLM counts it to the image as well.
+        """The tokens of an image. Only the first one is in the prompt. vLLM
+        adds the others, and counts the first one to the image as well.
 
         Audio is missing because the map knows only images and videos.
         """
-        return {self._content_image: 1, self._image_pad: 1}
+        return {self._media_markers["image"]: 1, self._image_pad: 1}
 
     @property
-    def raw_media_tokens(self) -> dict[str, MediaTokens]:
-        return {"image": MediaTokens(self._image_pad, before=(self._content_image,))}
+    def media_tokens(self) -> dict[str, MediaTokens]:
+        marker = self._media_markers["image"]
+        return {"image": MediaTokens(self._image_pad, before=(marker,))}
 
     def _encode(self, text: str) -> list[int]:
         if not text:
@@ -154,6 +161,12 @@ class InklingMessageRenderer(TokenRenderer):
         *,
         sampled: bool = False,
     ) -> None:
+        if kind not in self._text_kinds and (
+            kind not in self.media_kinds or role not in self.media_roles
+        ):
+            raise NotImplementedError(
+                f"{type(self).__name__} does not support {kind} parts in {role} messages"
+            )
         # The model samples its turn whole, so there the markers are content, too.
         out.special(self._roles[role], index, is_sampled=sampled, is_content=sampled)
         out.text(name, index, is_sampled=sampled, is_content=sampled)
@@ -163,21 +176,15 @@ class InklingMessageRenderer(TokenRenderer):
             )
             out.text(body, index, is_sampled=sampled, is_content=index >= 0)
         else:
-            self._add_media(out, role, kind, body, index)
+            self._add_media(out, kind, body, index, sampled=sampled)
         out.special(self._end_message, index, is_sampled=sampled, is_content=sampled)
 
     def _add_media(
-        self, out: TokenStream, role: str, kind: str, part: Any, index: int
+        self, out: TokenStream, kind: str, part: Any, index: int, *, sampled: bool
     ) -> None:
-        """Add the body of a media block, with its content marker."""
-        raise NotImplementedError
-
-    def _add_raw_media(
-        self, out: TokenStream, role: str, kind: str, part: Any, index: int, marker: int
-    ) -> None:
-        # vLLM looks for the marker and adds the placeholders after it.
-        out.special(marker, index, is_sampled=role == "assistant", is_content=True)
-        out.add_placeholder(kind, part)
+        # The model never samples media, in any role.
+        out.special(self._media_markers[kind], index, is_content=not sampled)
+        out.add_media(kind, part)
 
 
 def _message_blocks(

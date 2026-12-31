@@ -20,8 +20,8 @@ first one, and that R1-0528's corrected template uses throughout.
 from __future__ import annotations
 
 import json
-from typing import Any
 
+from renderers.media import text_of
 from renderers.reasoning import scan_reasoning, prompt_ends_in_reasoning
 
 from renderers.base import (
@@ -30,10 +30,11 @@ from renderers.base import (
     RenderedTokens,
     ToolSpec,
     Tokenizer,
-    reject_assistant_in_extension,
     resolve_thinking_retention,
     should_rerender_for_thinking_retention,
+    system_messages_first,
     trim_to_turn_close,
+    name_and_arguments,
 )
 from renderers.configs import DeepSeekV3RendererConfig
 from renderers.parsing import parse_deepseek_v3
@@ -61,6 +62,8 @@ class DeepSeekV3Renderer(TokenRenderer):
     this one. ``thinking_retention`` is a no-op here (no reasoning channel),
     stored for protocol uniformity.
     """
+
+    content_format = "string"
 
     @property
     def is_prefix_stable(self) -> bool:
@@ -125,18 +128,9 @@ class DeepSeekV3Renderer(TokenRenderer):
         assert len(ids) == 1, f"Expected single token for {token_str!r}, got {ids}"
         return ids[0]
 
-    @staticmethod
-    def _text(content: Any) -> str:
-        """Text of a message body; a content list is joined from its parts."""
-        if isinstance(content, list):
-            return "".join(p.get("text", "") for p in content if isinstance(p, dict))
-        return str(content or "")
-
     def render_order(self, messages: list[Message]) -> list[int]:
-        """System messages come first; the rest keep their order."""
-        return sorted(
-            range(len(messages)), key=lambda i: messages[i].get("role") != "system"
-        )
+        """See :func:`renderers.render_order`."""
+        return system_messages_first(messages)
 
     def _emit_generation_prompt(self, out: TokenStream, last_role: str | None) -> None:
         # Tool output flows directly into the answer. R1's <think> prefill
@@ -151,16 +145,13 @@ class DeepSeekV3Renderer(TokenRenderer):
     # Public API
     # ------------------------------------------------------------------
 
-    def render(
+    def _render_messages(
         self,
         messages: list[Message],
         *,
         tools: list[ToolSpec] | None = None,
         add_generation_prompt: bool = False,
     ) -> RenderedTokens:
-        if not messages:
-            raise ValueError("No messages provided.")
-
         out = TokenStream(self._tokenizer)
 
         # ── 1. BOS token ─────────────────────────────────────────────
@@ -174,7 +165,7 @@ class DeepSeekV3Renderer(TokenRenderer):
         for i in system:
             if segments:
                 segments.append(("\n\n", False, i))
-            segments.append((self._text(messages[i].get("content")), True, i))
+            segments.append((messages[i]["content"], True, i))
         out.message_segments(segments)
 
         # ── 3. Render the other messages ──────────────────────────────
@@ -188,7 +179,7 @@ class DeepSeekV3Renderer(TokenRenderer):
 
             if role == "user":
                 out.special(self._user_token, i)
-                out.text(self._text(msg.get("content")), i, is_content=True)
+                out.text(msg["content"], i, is_content=True)
                 if self._USER_OPENS_ASSISTANT:
                     # The marker belongs to the turn it opens.
                     out.special(
@@ -247,7 +238,7 @@ class DeepSeekV3Renderer(TokenRenderer):
     def get_stop_token_ids(self) -> list[int]:
         return [self._eos]
 
-    def bridge_to_next_turn(
+    def _bridge(
         self,
         previous_prompt_ids: list[int],
         previous_completion_ids: list[int],
@@ -255,13 +246,6 @@ class DeepSeekV3Renderer(TokenRenderer):
         *,
         tools: list[ToolSpec] | None = None,
     ) -> RenderedTokens | None:
-        if (
-            not previous_prompt_ids
-            or not new_messages
-            or reject_assistant_in_extension(new_messages)
-        ):
-            return None
-
         boundary = scan_reasoning(
             self._tokenizer,
             previous_completion_ids,
@@ -297,7 +281,7 @@ class DeepSeekV3Renderer(TokenRenderer):
 
         for i, msg in enumerate(new_messages):
             role = msg.get("role")
-            content = self._text(msg.get("content"))
+            content = text_of(msg["content"])
 
             if role == "user":
                 out.special(self._user_token, i)
@@ -340,14 +324,7 @@ class DeepSeekV3Renderer(TokenRenderer):
         flattened to its ``text`` parts. The R1 subclass overrides this to
         strip ``</think>`` from history.
         """
-        content = msg.get("content") or ""
-        if isinstance(content, list):
-            content = "".join(
-                p.get("text", "")
-                for p in content
-                if isinstance(p, dict) and p.get("type") == "text"
-            )
-        return content
+        return msg["content"]
 
     def _render_assistant(
         self,
@@ -383,14 +360,8 @@ class DeepSeekV3Renderer(TokenRenderer):
             for tc_idx, tc in enumerate(tool_calls):
                 if tc_idx > 0:
                     out.text("\n", msg_idx, is_sampled=True, is_content=True)
-                func = tc.get("function") or tc
-                name = func.get("name", "")
-                arguments = func.get("arguments", {})
-                args_str = (
-                    json.dumps(arguments, ensure_ascii=False)
-                    if not isinstance(arguments, str)
-                    else arguments
-                )
+                name, arguments = name_and_arguments(tc)
+                args_str = json.dumps(arguments, ensure_ascii=False)
                 # Format: <｜tool▁call▁begin｜>function<｜tool▁sep｜>{name}\n```json\n{args}\n```<｜tool▁call▁end｜>
                 # tool_sep is a special token; type ("function") and name+args are plain text.
                 out.special(
@@ -437,7 +408,7 @@ class DeepSeekV3Renderer(TokenRenderer):
             out.text(self._OUTPUT_SEPARATOR, msg_idx)
 
         out.special(self._tool_output_begin, msg_idx)
-        out.text(self._text(msg.get("content")), msg_idx, is_content=True)
+        out.text(text_of(msg["content"]), msg_idx, is_content=True)
         out.special(self._tool_output_end, msg_idx)
 
         if not next_is_tool:

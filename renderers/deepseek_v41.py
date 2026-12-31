@@ -87,6 +87,8 @@ class DeepSeekV41Renderer(DeepSeekV4Renderer):
             "the higher the value, the more thorough the reasoning)\n\n"
         )
 
+    _answers_system_messages = False
+
     def _is_turn_start(self, message: _LogicalMessage) -> bool:
         if message.role == "user":
             return any(block.kind != "tool_result" for block in message.blocks)
@@ -96,8 +98,10 @@ class DeepSeekV41Renderer(DeepSeekV4Renderer):
         return 0 if messages[0].role == "system" else None
 
     @staticmethod
-    def _tool_call_arguments(raw_arguments: Any) -> Any:
-        arguments = raw_arguments
+    def _name_and_arguments(tool_call: Mapping[str, Any]) -> tuple[str, dict]:
+        function = tool_call.get("function") or tool_call
+        name = function.get("name") or ""
+        arguments = raw_arguments = function.get("arguments", {})
         # A JSON string, possibly double-encoded.
         for _ in range(2):
             if not isinstance(arguments, str):
@@ -107,10 +111,10 @@ class DeepSeekV41Renderer(DeepSeekV4Renderer):
             except ValueError:
                 break
         if isinstance(arguments, Mapping):
-            return dict(arguments)
-        return {"arguments": raw_arguments}
+            return name, dict(arguments)
+        return name, {"arguments": raw_arguments}
 
-    def render(
+    def _render_messages(
         self,
         messages: list[Message],
         *,
@@ -122,11 +126,11 @@ class DeepSeekV41Renderer(DeepSeekV4Renderer):
                 "the DeepSeek-V4.1 renderer does not render mid-conversation system messages"
             )
         messages = [_split_inline_reasoning(message) for message in messages]
-        return super().render(
+        return super()._render_messages(
             messages, tools=tools, add_generation_prompt=add_generation_prompt
         )
 
-    def bridge_to_next_turn(
+    def _bridge(
         self,
         previous_prompt_ids: list[int],
         previous_completion_ids: list[int],
@@ -137,7 +141,7 @@ class DeepSeekV41Renderer(DeepSeekV4Renderer):
     ) -> RenderedTokens | None:
         if any(message["role"] == "system" for message in new_messages):
             return None
-        return super().bridge_to_next_turn(
+        return super()._bridge(
             previous_prompt_ids,
             previous_completion_ids,
             new_messages,

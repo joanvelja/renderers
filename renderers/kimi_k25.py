@@ -24,30 +24,25 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
-from functools import partial
-from pathlib import Path
 from typing import Any
 
 from renderers.reasoning import scan_reasoning, prompt_ends_in_reasoning
 
 from renderers.base import (
-    TRUSTED_REVISIONS,
     Message,
-    MultiModalData,
     ParsedResponse,
     ParsedToolCall,
     RenderedTokens,
     Tokenizer,
     ToolCallParseStatus,
     ToolSpec,
-    _require_transformers,
     load_json,
     message_reasoning,
-    reject_assistant_in_extension,
     resolve_thinking_retention,
     should_rerender_for_thinking_retention,
     trim_to_turn_close,
     unmark_prefill,
+    name_and_arguments,
 )
 from renderers.configs import KimiK25RendererConfig
 from renderers.parsing import (
@@ -55,12 +50,7 @@ from renderers.parsing import (
     _reasoning_end_token_index,
     parse_kimi_k2_section,
 )
-from renderers.qwen3_vl import (
-    _image_hash,
-    _is_image_part,
-    _is_video_part,
-    _load_pil_image,
-)
+from renderers.media import is_image_part, text_of
 from renderers.stream import TokenRenderer, TokenStream
 
 # ---------------------------------------------------------------------------
@@ -644,18 +634,12 @@ class KimiK25Renderer(TokenRenderer):
         # Completing a tool cycle strips its earlier reasoning, even with thinking=False.
         return False
 
-    is_multimodal = True
-    supports_process_multimodal = True
-
     def __init__(
         self,
         tokenizer: Tokenizer,
         config: KimiK25RendererConfig | None = None,
-        *,
-        processor: Any = None,
     ):
         self._tokenizer = tokenizer
-        self._processor = processor
         self.config = config or KimiK25RendererConfig()
         self.effective_thinking_retention = resolve_thinking_retention(
             self.config,
@@ -678,10 +662,7 @@ class KimiK25Renderer(TokenRenderer):
 
         # Media tokens for vision support. The K2.5 chat template wraps each
         # image with ``<|media_begin|>image<|media_content|><|media_pad|><|media_end|>``
-        # (literal text "image" between the two specials). Unlike Qwen-VL,
-        # only ONE ``<|media_pad|>`` lands in ``input_ids`` per image — the
-        # model expands per-patch internally from ``pixel_values`` /
-        # ``grid_thws``. ``mm_placeholders.length`` is therefore 1 per image.
+        # (literal text "image" between the two specials).
         self._media_begin = self._token_id("<|media_begin|>")
         self._media_content = self._token_id("<|media_content|>")
         self._media_pad = self._token_id("<|media_pad|>")
@@ -690,84 +671,24 @@ class KimiK25Renderer(TokenRenderer):
         # The stop token for generation
         self._endoftext: int | None = self._try_token_id("<|endoftext|>")
 
-        # Per-instance image-processor cache (FIFO-bounded). Same shape as
-        # ``Qwen3VLRenderer._image_cache`` — keyed by content hash, value is
-        # ``(processor_out, num_patches)``. ``num_patches`` is informational
-        # for Kimi (we emit a single placeholder regardless), but kept for
-        # consistency / debugging.
-        self._image_cache: dict[str, tuple[Any, int]] = {}
+    media_kinds = ("image",)
+    media_roles = ("system", "developer", "user", "tool")
 
     @property
     def mm_token_type_id_map(self) -> dict[int, int]:
-        """Token-id → modality marker. For Kimi K2.5 only ``<|media_pad|>``
-        carries an image marker (1); the model expands per-patch attention
-        internally from ``pixel_values``."""
+        """``<|media_pad|>`` stands for an image (1)."""
         return {self._media_pad: 1}
-
-    def _get_processor(self):
-        if self._processor is not None:
-            return self._processor
-        name = getattr(self._tokenizer, "name_or_path", None)
-        if not name:
-            raise RuntimeError(
-                "KimiK25Renderer needs a processor to render image content. "
-                "Pass `processor=AutoProcessor.from_pretrained(name, trust_remote_code=True, "
-                "revision=<pinned sha>)` to the constructor, or load the tokenizer with a "
-                "known name_or_path so the processor can be auto-loaded."
-            )
-        # Kimi's processor is Python code in the model repo. Like the tokenizer,
-        # it only runs in the version that was reviewed.
-        revision = TRUSTED_REVISIONS.get(name)
-        if revision is None and not Path(name).expanduser().is_dir():
-            raise RuntimeError(
-                f"The image processor of {name!r} runs code from its repository, "
-                "and no version of it was reviewed. Pass `processor=...` instead."
-            )
-        transformers = _require_transformers("Auto-loading a Kimi K2.5 processor")
-        self._processor = transformers.AutoProcessor.from_pretrained(
-            name, trust_remote_code=True, revision=revision
-        )
-        return self._processor
-
-    def _process_image(self, part: dict[str, Any]):
-        """Resolve, process, and characterize a single image part for Kimi K2.5.
-
-        Returns ``(pil, processor_out, num_patches, image_hash)`` where
-        ``processor_out`` contains ``pixel_values`` and ``grid_thws``
-        (Kimi's keys; differ from Qwen-VL's ``image_grid_thw``). Single
-        ``<|media_pad|>`` per image in the token stream; the patch count
-        is informational only.
-        """
-        pil = _load_pil_image(part)
-        h = _image_hash(pil)
-        cached = self._image_cache.get(h)
-        if cached is not None:
-            out, num_patches = cached
-            return pil, out, num_patches, h
-        proc = self._get_processor()
-        img_proc = proc.image_processor
-        # Kimi's vision processor takes a media-dict shape, not raw PIL.
-        media_item = {"type": "image", "image": pil}
-        out = img_proc.preprocess([media_item], return_tensors="np")
-        # Patch count via the processor's own calculator (matches the
-        # model's per-patch attention count); kept for debugging.
-        num_patches = int(img_proc.media_tokens_calculator(media_item))
-        if len(self._image_cache) >= self.config.image_cache_max:
-            self._image_cache.pop(next(iter(self._image_cache)))
-        self._image_cache[h] = (out, num_patches)
-        return pil, out, num_patches, h
 
     # ------------------------------------------------------------------
     # Token helpers
     # ------------------------------------------------------------------
 
-    def render(
+    def _render_messages(
         self,
         messages: list[Message],
         *,
         tools: list[ToolSpec] | None = None,
         add_generation_prompt: bool = False,
-        process_multimodal: bool = True,
     ) -> RenderedTokens:
         """Render messages to tokens, matching the K2.5 chat template.
 
@@ -782,9 +703,6 @@ class KimiK25Renderer(TokenRenderer):
           - Generation prompt: ``<|im_assistant|>assistant<|im_middle|>``
             + ``<think>`` (or ``<think></think>`` when thinking off)
         """
-        if not messages:
-            raise ValueError("No messages provided.")
-
         # Hist/suffix split — assistants up to and including the last
         # non-tool-call assistant strip reasoning_content, those after
         # preserve it (matches the template's hist_msgs vs suffix_msgs).
@@ -796,7 +714,6 @@ class KimiK25Renderer(TokenRenderer):
                 break
 
         out = TokenStream(self._tokenizer)
-        emit_image = partial(self._emit_image, out, process_multimodal)
 
         # ── Tool declaration prefix (comes first) ──
         # K2.5/K2.6's tokenizer auto-computes ``tools_ts_str`` and threads
@@ -859,18 +776,16 @@ class KimiK25Renderer(TokenRenderer):
                     out,
                     msg,
                     i,
-                    emit_image=emit_image,
                 )
-            elif msg.get("content") is not None:
+            else:
                 # User / other content branches — images allowed. All
                 # non-assistant content is conversation history, never
                 # sampled by the model. The body is caller-provided, so
                 # ``is_content=True`` over the content emit.
                 self._emit_content(
                     out,
-                    msg.get("content"),
+                    msg["content"],
                     i,
-                    emit_image=emit_image,
                     is_sampled=False,
                     is_content=True,
                 )
@@ -917,23 +832,14 @@ class KimiK25Renderer(TokenRenderer):
             stop.append(self._endoftext)
         return stop
 
-    def bridge_to_next_turn(
+    def _bridge(
         self,
         previous_prompt_ids: list[int],
         previous_completion_ids: list[int],
         new_messages: list[Message],
         *,
         tools: list[ToolSpec] | None = None,
-        previous_multi_modal_data: MultiModalData | None = None,
-        process_multimodal: bool = True,
     ) -> "RenderedTokens | None":
-        if (
-            not previous_prompt_ids
-            or not new_messages
-            or reject_assistant_in_extension(new_messages)
-        ):
-            return None
-
         boundary = scan_reasoning(
             self._tokenizer,
             previous_completion_ids,
@@ -969,14 +875,7 @@ class KimiK25Renderer(TokenRenderer):
         if previous_ids is None:
             return None
 
-        # Seed combined-token list with prior turn so placeholder offsets
-        # are absolute in the bridged sequence.
-        out = TokenStream(
-            self._tokenizer,
-            previous_ids,
-            previous_multi_modal_data,
-        )
-        emit_image = partial(self._emit_image, out, process_multimodal)
+        out = TokenStream(self._tokenizer, previous_ids)
 
         # Bridge handles user/system/tool only (reject_assistant_in_extension
         # blocks assistants), so no hist/suffix split needed.
@@ -998,14 +897,12 @@ class KimiK25Renderer(TokenRenderer):
                     out,
                     msg,
                     i,
-                    emit_image=emit_image,
                 )
-            elif msg.get("content") is not None:
+            else:
                 self._emit_content(
                     out,
-                    msg.get("content"),
+                    msg["content"],
                     i,
-                    emit_image=emit_image,
                     is_sampled=False,
                     is_content=True,
                 )
@@ -1024,7 +921,6 @@ class KimiK25Renderer(TokenRenderer):
     def _emit_image(
         self,
         out: TokenStream,
-        process_multimodal: bool,
         part: dict[str, Any],
         msg_idx: int = -1,
         *,
@@ -1033,24 +929,15 @@ class KimiK25Renderer(TokenRenderer):
     ) -> None:
         """Emit ``<|media_begin|>image<|media_content|><|media_pad|><|media_end|>\\n``.
 
-        An image is a single ``<|media_pad|>``: the model expands it from
-        ``grid_thws``. The newline is part of the template, whatever follows.
+        The newline is part of the template, whatever follows.
         """
-        features = image_hash = None
-        if process_multimodal:
-            _, features, _, image_hash = self._process_image(part)
         out.special(self._media_begin, msg_idx, is_sampled=is_sampled)
         out.text("image", msg_idx, is_sampled=is_sampled)
         out.special(self._media_content, msg_idx, is_sampled=is_sampled)
         out.special(
             self._media_pad, msg_idx, is_sampled=is_sampled, is_content=is_content
         )
-        if features is not None and image_hash is not None:
-            # The model's forward takes the grid under Kimi's own key.
-            item = {k: features[k] for k in ("pixel_values", "grid_thws")}
-            out.add_media("image", image_hash, item, tokens=1)
-        else:
-            out.add_placeholder("image", part)
+        out.add_media("image", part)
         out.special(self._media_end, msg_idx, is_sampled=is_sampled)
         out.text("\n", msg_idx, is_sampled=is_sampled)
 
@@ -1060,28 +947,17 @@ class KimiK25Renderer(TokenRenderer):
         content: Any,
         msg_idx: int,
         *,
-        emit_image=None,
         is_sampled: bool,
         is_content: bool = True,
         prefix: str = "",
     ) -> None:
-        """Emit message content, handling strings, multipart lists, and (when
-        ``emit_image`` is supplied) image parts.
-
-        The image-emission callback is opt-in so non-multimodal callers
-        (assistant body rewriting, etc.) don't need to know about it.
-
-        Note: each image emits its own trailing ``\\n`` after
-        ``<|media_end|>`` (see :meth:`_emit_image`), so consecutive images naturally
-        produce the template's ``...<|media_end|>\\n<|media_begin|>...``
-        pattern without an inter-image separator here.
+        """Emit message content with its images.
 
         Text is tokenized in one pass, as in the template, together with
         ``prefix``: template text that comes right before the content.
 
-        ``is_content`` propagates to text emits and to the
-        ``<|media_pad|>`` body token of each image; the surrounding
-        media wrap tokens are always scaffold (handled by ``emit_image``).
+        ``is_content`` is for the text and the ``<|media_pad|>`` of each image. The
+        tokens around that are scaffold.
         """
         segments = [(prefix, False)]
 
@@ -1089,23 +965,16 @@ class KimiK25Renderer(TokenRenderer):
             out.segments(segments, msg_idx, is_sampled=is_sampled)
             segments.clear()
 
-        if isinstance(content, str):
-            content = [{"type": "text", "text": content}]
-        for part in content if isinstance(content, list) else []:
-            if not isinstance(part, dict):
-                continue
-            if _is_video_part(part):
-                raise NotImplementedError(
-                    "Video parts are not yet supported by KimiK25Renderer."
+        if not isinstance(content, list):
+            content = [{"type": "text", "text": text_of(content)}]
+        for part in content:
+            if is_image_part(part):
+                flush()
+                self._emit_image(
+                    out, part, msg_idx, is_sampled=is_sampled, is_content=is_content
                 )
-            if _is_image_part(part):
-                if emit_image is not None:  # else the caller is text-only
-                    flush()
-                    emit_image(
-                        part, msg_idx, is_sampled=is_sampled, is_content=is_content
-                    )
-            elif part.get("type") == "text":
-                segments.append((part.get("text", ""), is_content))
+            else:
+                segments.append((part["text"], is_content))
         flush()
 
     def _generation_prompt_ids(self) -> list[int]:
@@ -1131,44 +1000,17 @@ class KimiK25Renderer(TokenRenderer):
 
         ``is_suffix`` mirrors the template's hist/suffix split — historical
         assistants strip ``reasoning_content`` (template emits literal
-        ``<think></think>``), suffix assistants preserve it.
+        ``<think></think>``), suffix assistants preserve it unless ``thinking``
+        is off.
         """
-        content = msg.get("content")
-        reasoning_content: str = ""
-
-        # Extract reasoning from structured content parts or inline <think> tags
-        if isinstance(given := message_reasoning(msg), str):
-            reasoning_content = given
-            if isinstance(content, list):
-                text_content = "".join(
-                    p.get("text", "")
-                    for p in content
-                    if isinstance(p, dict) and p.get("type") == "text"
-                )
-            else:
-                text_content = content or ""
-        elif isinstance(content, list):
-            thinking_parts = [
-                p.get("thinking", "")
-                for p in content
-                if isinstance(p, dict) and p.get("type") == "thinking"
-            ]
-            text_parts = [
-                p.get("text", "")
-                for p in content
-                if isinstance(p, dict) and p.get("type") == "text"
-            ]
-            reasoning_content = "".join(thinking_parts)
-            text_content = "".join(text_parts)
-        elif isinstance(content, str) and "</think>" in content:
-            before, _, after = content.partition("</think>")
-            if "<think>" in before:
+        text_content = text_of(msg["content"])
+        reasoning_content = message_reasoning(msg)
+        if not isinstance(reasoning_content, str):
+            reasoning_content = ""
+            if "</think>" in text_content:
+                before, _, after = text_content.partition("</think>")
                 reasoning_content = before.split("<think>", 1)[-1]
-            else:
-                reasoning_content = before
-            text_content = after.lstrip("\n")
-        else:
-            text_content = content or ""
+                text_content = after.lstrip("\n")
 
         # Assistant body is model-sampled content: ``<think>...</think>``
         # block, text content, and any tool_calls section all live in
@@ -1176,7 +1018,7 @@ class KimiK25Renderer(TokenRenderer):
         # ``render`` (also is_sampled=True; it's the model's stop
         # signal). On assistant tokens ``is_content == sampled_mask`` by
         # construction.
-        if is_suffix:
+        if is_suffix and self.config.thinking:
             out.text(
                 f"<think>{reasoning_content}</think>",
                 msg_idx,
@@ -1196,13 +1038,8 @@ class KimiK25Renderer(TokenRenderer):
                 is_content=True,
             )
             for tc in tool_calls:
-                func = tc.get("function") or tc
-                arguments = func.get("arguments", {})
-                args_str = (
-                    json.dumps(arguments, ensure_ascii=False)
-                    if not isinstance(arguments, str)
-                    else arguments
-                )
+                _, arguments = name_and_arguments(tc)
+                args_str = json.dumps(arguments, ensure_ascii=False)
                 # Template emits ``tool_call['id']`` verbatim — empty when
                 # missing. Round-trip requires caller to pass id in
                 # ``functions.{name}:{idx}`` form (Kimi's parser recovers
@@ -1240,8 +1077,6 @@ class KimiK25Renderer(TokenRenderer):
         out: TokenStream,
         msg: Message,
         msg_idx: int,
-        *,
-        emit_image=None,
     ) -> None:
         """Emit tool-result body (after the role tag): ``## Return of {id}\\n``
         + content. No ``<|im_end|>``; caller emits that.
@@ -1249,11 +1084,6 @@ class KimiK25Renderer(TokenRenderer):
         The K2.5 template emits the ``## Return of …`` header unconditionally
         — when ``tool_call_id`` is missing the interpolation yields empty
         string and you get ``## Return of \\n``. We mirror that.
-
-        ``emit_image`` is threaded through to ``_emit_content`` so image parts
-        inside ``content`` lists (browser-agent screenshots, etc.) render as
-        ``<|media_begin|>image<|media_content|><|media_pad|><|media_end|>``
-        inline. Without it those parts are silently dropped.
         """
         # Tool messages are conversation-history injected by the runtime
         # between assistant turns — the model never samples any of these
@@ -1265,7 +1095,6 @@ class KimiK25Renderer(TokenRenderer):
             out,
             msg.get("content"),
             msg_idx,
-            emit_image=emit_image,
             is_sampled=False,
             is_content=True,
             prefix=f"## Return of {tool_call_id}\n",

@@ -16,43 +16,40 @@ reasoning re-emit that exact wrapper so a grown full render preserves the byte
 prefix under which each completion was sampled. This is a deliberate stability
 deviation from ``apply_chat_template``; E2B/E4B remain template-faithful because
 their revision has no such prefill.
+
+Text that comes with tool calls goes before them, where the model wrote it. The
+template moves it after the results and ends the turn there, which would change
+tokens that were already sampled (discussion 115 of ``gemma-4-31B-it``).
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from itertools import pairwise
 from typing import Any
 
-from renderers.reasoning import scan_reasoning, prompt_ends_in_reasoning
+from renderers.reasoning import prompt_ends_in_reasoning
 
 from renderers.base import (
     MediaTokens,
     Message,
-    MultiModalData,
     ParsedResponse,
     ParsedToolCall,
     RenderedTokens,
     Tokenizer,
     ToolCallParseStatus,
     ToolSpec,
-    _require_transformers,
     load_json,
     message_reasoning,
-    reject_assistant_in_extension,
     resolve_thinking_retention,
     should_rerender_for_thinking_retention,
     trim_to_turn_close,
     unmark_prefill,
+    name_and_arguments,
 )
 
 from renderers.configs import Gemma4RendererConfig
-from renderers.qwen3_vl import (
-    _image_hash,
-    _is_image_part,
-    _is_video_part,
-    _load_pil_image,
-    _store_image,
-)
+from renderers.media import is_image_part, text_of
 from renderers.stream import BufferedTokenStream, TokenRenderer
 
 _ESCAPE = '<|"|>'
@@ -226,23 +223,6 @@ def _strip_thinking(text: str) -> str:
     return result.strip()
 
 
-def _coerce_tool_arguments(arguments: Any) -> Mapping[str, Any]:
-    if arguments is None:
-        return {}
-    if isinstance(arguments, Mapping):
-        return arguments
-    if isinstance(arguments, str):
-        try:
-            parsed = load_json(arguments)
-        except ValueError as exc:
-            raise TypeError(
-                "Gemma 4 tool_calls[].function.arguments must be a JSON object."
-            ) from exc
-        if isinstance(parsed, Mapping):
-            return parsed
-    raise TypeError("Gemma 4 tool_calls[].function.arguments must be a JSON object.")
-
-
 class _ArgumentParser:
     """Recursive parser for Gemma 4's unquoted-key argument syntax."""
 
@@ -360,6 +340,9 @@ class _ArgumentParser:
 class Gemma4Renderer(TokenRenderer):
     """Deterministic renderer for the canonical Gemma 4 instruction models."""
 
+    supports_previous_tool_call_ids = True
+    names_tool_results = True
+
     @property
     def is_prefix_stable(self) -> bool:
         """Whether full renders preserve completed conversation prefixes."""
@@ -367,18 +350,13 @@ class Gemma4Renderer(TokenRenderer):
         return False
 
     _config_cls = Gemma4RendererConfig
-    is_multimodal = True
-    supports_process_multimodal = True
 
     def __init__(
         self,
         tokenizer: Tokenizer,
         config: Gemma4RendererConfig | None = None,
-        *,
-        processor: Any = None,
     ):
         self._tokenizer = tokenizer
-        self._processor = processor
         self.config = config or Gemma4RendererConfig()
         model_name = getattr(tokenizer, "name_or_path", "")
         chat_template = getattr(tokenizer, "chat_template", "") or ""
@@ -420,8 +398,6 @@ class Gemma4Renderer(TokenRenderer):
         self._image = self._required_id("<|image|>")
         self._eoi = self._required_id("<image|>")
         self._model_prefix = self._encode("model\n")
-        self._thought_prefix = self._encode("thought\n")
-        self._image_cache: dict[str, tuple[Any, int]] = {}
 
     def _required_id(self, token: str) -> int:
         token_id = self._tokenizer.convert_tokens_to_ids(token)
@@ -430,53 +406,16 @@ class Gemma4Renderer(TokenRenderer):
         )
         return token_id
 
+    media_kinds = ("image",)
+    media_roles = ("user", "assistant", "tool")
+
     @property
-    def raw_media_tokens(self) -> dict[str, MediaTokens]:
+    def media_tokens(self) -> dict[str, MediaTokens]:
         return {"image": MediaTokens(self._image, (self._boi,), (self._eoi,))}
 
     @property
     def mm_token_type_id_map(self) -> dict[int, int]:
         return {self._image: 1}
-
-    def _get_processor(self):
-        if self._processor is not None:
-            return self._processor
-        name = getattr(self._tokenizer, "name_or_path", None)
-        if not name:
-            raise RuntimeError(
-                "Gemma4Renderer needs Gemma4Processor for image inputs. Pass "
-                "processor=AutoProcessor.from_pretrained(...) or use a tokenizer "
-                "with a known name_or_path."
-            )
-        transformers = _require_transformers("Auto-loading a Gemma 4 processor")
-        try:
-            self._processor = transformers.AutoProcessor.from_pretrained(name)
-        except (ImportError, ValueError) as exc:
-            raise RuntimeError(
-                "Gemma 4 image rendering requires a Transformers release with "
-                "Gemma4Processor support. Upgrade Transformers and retry."
-            ) from exc
-        return self._processor
-
-    def _process_image(self, part: dict[str, Any]):
-        pil = _load_pil_image(part)
-        image_hash = _image_hash(pil)
-        cached = self._image_cache.get(image_hash)
-        if cached is not None:
-            output, count = cached
-            return output, count, image_hash
-        processor = self._get_processor()
-        output = processor.image_processor(images=[pil], return_tensors="np")
-        counts = output.get("num_soft_tokens_per_image")
-        if counts is None:
-            raise RuntimeError(
-                "Gemma4ImageProcessor did not return num_soft_tokens_per_image."
-            )
-        count = int(counts[0])
-        _store_image(
-            self._image_cache, image_hash, (output, count), self.config.image_cache_max
-        )
-        return output, count, image_hash
 
     @classmethod
     def _is_user_query_message(cls, msg: Message) -> bool:
@@ -489,26 +428,10 @@ class Gemma4Renderer(TokenRenderer):
         *,
         assistant_body: bool,
     ) -> None:
-        if em.raw_media:
-            # The engine puts the begin and end tokens around the image too.
-            em.special(self._image, is_sampled=assistant_body, is_content=True)
-            em.add_placeholder("image", part)
-            return
-        output, count, image_hash = self._process_image(part)
-        em.special(
-            self._boi,
-            is_sampled=assistant_body,
-            is_content=assistant_body,
-        )
-        for _ in range(count):
-            em.special(self._image, is_sampled=assistant_body, is_content=True)
-        item = {k: output[k] for k in ("pixel_values", "image_position_ids")}
-        em.add_media("image", image_hash, item, tokens=count)
-        em.special(
-            self._eoi,
-            is_sampled=assistant_body,
-            is_content=assistant_body,
-        )
+        # The engine puts the begin and end tokens around the image. The model
+        # never samples media, in any role.
+        em.special(self._image, is_content=not assistant_body)
+        em.add_media("image", part)
 
     def _emit_content(
         self,
@@ -517,44 +440,16 @@ class Gemma4Renderer(TokenRenderer):
         role: str,
     ) -> bool:
         is_assistant = role == "assistant"
-        if isinstance(content, str):
-            text = _strip_thinking(content) if is_assistant else content.strip()
-            em.text(text, is_sampled=is_assistant, is_content=True)
-            return bool(text.strip())
-        if content is None:
-            return False
         if not isinstance(content, list):
-            text = str(content).strip()
-            em.text(text, is_sampled=is_assistant, is_content=True)
-            return bool(text)
-
+            content = [{"type": "text", "text": text_of(content)}]
         has_content = False
-        for item in content:
-            if not isinstance(item, Mapping):
-                raise ValueError(f"Unexpected Gemma 4 content item: {item!r}")
-            # Classify media before text: HF Arrow schema unification
-            # (``Dataset.from_list`` over a heterogeneous content list) adds
-            # ``text: None`` to every image part, so a key-presence check on
-            # ``text`` would swallow images and skip token expansion.
-            part = dict(item)
-            if _is_image_part(part):
-                self._emit_image(
-                    em,
-                    part,
-                    assistant_body=is_assistant,
-                )
+        for part in content:
+            if is_image_part(part):
+                self._emit_image(em, part, assistant_body=is_assistant)
                 has_content = True
-            elif _is_video_part(part) or part.get("type") in (
-                "audio",
-                "input_audio",
-            ):
-                raise NotImplementedError(
-                    "Gemma4Renderer currently supports image inputs; audio and "
-                    "video inputs are not yet implemented."
-                )
-            elif part.get("type") == "text" or "text" in part:
-                raw = str(part.get("text") or "")
-                text = _strip_thinking(raw) if is_assistant else raw.strip()
+            else:
+                text = part["text"]
+                text = _strip_thinking(text) if is_assistant else text.strip()
                 em.text(text, is_sampled=is_assistant, is_content=True)
                 has_content = has_content or bool(text.strip())
         return has_content
@@ -577,27 +472,12 @@ class Gemma4Renderer(TokenRenderer):
                 is_content=assistant_body,
             )
 
-        media: list[dict[str, Any]] = []
+        media: list[Any] = []
         if isinstance(response, list):
-            text = ""
-            for raw_part in response:
-                if not isinstance(raw_part, Mapping):
-                    continue
-                # Media before text, for the same schema-unification reason
-                # as ``_emit_content``.
-                part = dict(raw_part)
-                if _is_image_part(part):
-                    media.append(part)
-                elif _is_video_part(part) or part.get("type") in (
-                    "audio",
-                    "input_audio",
-                ):
-                    raise NotImplementedError(
-                        "Gemma4Renderer tool responses currently support images only."
-                    )
-                elif part.get("type") == "text" or "text" in part:
-                    text += str(part.get("text") or "")
-            response = text
+            # Those in an assistant message haven't been read yet.
+            response, _ = self._read_parts("tool", response)
+            media = [part for part in response if is_image_part(part)]
+            response = text_of(response)
 
         if isinstance(response, Mapping):
             em.text(
@@ -611,18 +491,16 @@ class Gemma4Renderer(TokenRenderer):
                 is_content=True,
             )
         else:
+            quote = _ESCAPE if isinstance(response, str) else ""
+            value = response if quote else _format_argument(response, escape_keys=False)
             em.text(
-                f"response:{name}{{value:",
+                f"response:{name}{{value:{quote}",
                 is_sampled=assistant_body,
                 is_content=assistant_body,
             )
+            em.text(value, is_sampled=assistant_body, is_content=True)
             em.text(
-                _format_argument(response, escape_keys=False),
-                is_sampled=assistant_body,
-                is_content=True,
-            )
-            em.text(
-                "}",
+                f"{quote}}}",
                 is_sampled=assistant_body,
                 is_content=assistant_body,
             )
@@ -638,19 +516,28 @@ class Gemma4Renderer(TokenRenderer):
                 assistant_body=assistant_body,
             )
 
-    def render(
+    def render_order(self, messages: list[Message]) -> list[int] | None:
+        """See :func:`renderers.render_order`."""
+        # Tool results come between the calls of a message and the end of its turn,
+        # unless the turn stays open or the next assistant message continues it.
+        for i, (message, following) in enumerate(pairwise(messages)):
+            if message.get("tool_calls") and following.get("role") == "tool":
+                later = (m.get("role") for m in messages[i + 1 :])
+                next_role = next(
+                    (role for role in later if role != "tool"), "assistant"
+                )
+                if next_role != "assistant":
+                    return None
+        return list(range(len(messages)))
+
+    def _render_messages(
         self,
         messages: list[Message],
         *,
         tools: list[ToolSpec] | None = None,
         add_generation_prompt: bool = False,
-        process_multimodal: bool = True,
     ) -> RenderedTokens:
-        if not messages:
-            raise ValueError("No messages provided.")
-
         em = BufferedTokenStream(self._tokenizer)
-        em.raw_media = not process_multimodal
 
         em.set_msg_idx(-1)
         em.special(self._bos)
@@ -670,29 +557,13 @@ class Gemma4Renderer(TokenRenderer):
                 em.text("\n")
                 previous_message_type = "think"
             if first_is_system:
-                content = messages[0].get("content")
+                content = messages[0]["content"]
                 if isinstance(content, str):
                     em.text(content.strip(), is_sampled=False, is_content=True)
-                elif isinstance(content, list):
-                    for item in content:
-                        # ``"text" in item`` alone would accept a schema-unified
-                        # image part (which carries ``text: None``) and silently
-                        # drop the image, so reject media parts explicitly.
-                        part = dict(item) if isinstance(item, Mapping) else {}
-                        if (
-                            not part
-                            or "text" not in part
-                            or _is_image_part(part)
-                            or _is_video_part(part)
-                        ):
-                            raise ValueError(
-                                "Gemma 4 system content lists may contain text parts only."
-                            )
-                        em.text(
-                            str(part.get("text") or "").strip() + " ",
-                            is_sampled=False,
-                            is_content=True,
-                        )
+                else:
+                    for part in content:
+                        text = part["text"].strip() + " "
+                        em.text(text, is_sampled=False, is_content=True)
             if tools:
                 for tool in tools:
                     if tool.get("type") not in (None, "function"):
@@ -774,26 +645,17 @@ class Gemma4Renderer(TokenRenderer):
 
             tool_calls = msg.get("tool_calls") or []
             legacy_responses = msg.get("tool_responses") or []
-            # A sampled Gemma 4 turn halts at ``<|tool_response>`` right after
-            # its calls, so visible content on a tool-calling message can only
-            # precede them. Google's template appends it after the folded
-            # response and then closes the turn (HF discussion #115); rendering
-            # it that way would rewrite the sampled stream, so this is a
-            # deliberate deviation in two parts: the content goes before the
-            # calls, and ``has_content`` stays False so a trailing tool cycle
-            # is left open after the responses, awaiting continuation like an
-            # empty-content tool call. Legacy ``tool_responses`` messages keep
-            # the template's placement, where ``content`` is the post-response
-            # answer.
+            # The model stops right after its calls, so its text came before them.
+            # It doesn't count as content after the results, which would end the
+            # turn. With ``tool_responses`` in the same message, the text is the
+            # answer to those, as in the template.
             content_first = bool(tool_calls) and not legacy_responses
             has_content = False
             if content_first:
                 self._emit_content(em, msg.get("content"), role)
             if tool_calls:
                 for tool_call in tool_calls:
-                    function = tool_call.get("function") or tool_call
-                    name = function.get("name") or ""
-                    arguments = _coerce_tool_arguments(function.get("arguments"))
+                    name, arguments = name_and_arguments(tool_call)
                     body = (
                         "call:" + name + _format_argument(arguments, escape_keys=False)
                     )
@@ -988,18 +850,13 @@ class Gemma4Renderer(TokenRenderer):
         tools: list[ToolSpec] | None = None,
         prompt_ids: list[int] | None = None,
     ) -> ParsedResponse:
-        """Parse explicit thought channels and prompt-prefilled continuations.
+        """Split a completion into its thoughts, tool calls and content.
 
-        Pass ``prompt_ids`` to distinguish a truncated post-tool thought from
-        ordinary first-turn content. Without it, parse the completion as
-        self-contained and require an explicit thought channel.
+        Without ``prompt_ids``, a thought that the prompt has opened, like after
+        a tool response, is taken for content.
         """
-        stop_ids = {self._turn_end, self._tool_response_start, self._eos}
-        end = len(token_ids)
-        for i, token_id in enumerate(token_ids):
-            if token_id in stop_ids:
-                end = i
-                break
+        stop_ids = set(self.get_stop_token_ids())
+        end = next((i for i, t in enumerate(token_ids) if t in stop_ids), None)
         ids = list(token_ids[:end])
 
         prefix = [self._turn_start, *self._model_prefix]
@@ -1008,7 +865,7 @@ class Gemma4Renderer(TokenRenderer):
             ids = ids[len(prefix) :]
             base_offset = len(prefix)
 
-        prefilled_thinking = prompt_ends_in_reasoning(
+        thinking = continues_thought = prompt_ends_in_reasoning(
             self._tokenizer,
             prompt_ids,
             open_marker="<|channel>thought",
@@ -1016,138 +873,68 @@ class Gemma4Renderer(TokenRenderer):
             stop_ids=stop_ids,
             initial_only=False,
         )
-        boundary = scan_reasoning(
-            self._tokenizer,
-            ids,
-            prefilled=prefilled_thinking,
-            initial_only=False,
-            open_id=self._channel_start,
-            close_id=self._channel_end,
-            tool_start_id=self._tool_call_start,
-            tool_start_closes_reasoning=True,
-        )
-        if boundary.is_open:
-            reasoning = (boundary.text or "").removeprefix("thought\n").strip()
-            return ParsedResponse(
-                content="",
-                reasoning_content=reasoning,
-                reasoning_complete=False,
-            )
-
-        def thought_end(start: int) -> int:
-            """Index of the closer, else of a tool call that ended the thought."""
-            closer = self._channel_end
-            if self._channel_end not in ids[start:] and boundary.closed_by_tool:
-                closer = self._tool_call_start
-            return next((i for i in range(start, len(ids)) if ids[i] == closer), -1)
-
-        reasoning: str | None = None
+        thoughts: list[list[int]] = [[]] if continues_thought else []
         content_ids: list[int] = []
-        cursor = 0
-        if ids and ids[0] == self._channel_start:
-            channel_end = thought_end(1)
-            thought_start = 1
-            if ids[thought_start : thought_start + len(self._thought_prefix)] == (
-                self._thought_prefix
-            ):
-                thought_start += len(self._thought_prefix)
-            if channel_end == -1:
-                reasoning = self._decode(ids[thought_start:]).strip()
-                return ParsedResponse(
-                    content="",
-                    reasoning_content=reasoning,
-                    tool_calls=[],
-                    reasoning_complete=False,
-                )
-            reasoning = self._decode(ids[thought_start:channel_end]).strip()
-            cursor = channel_end + int(ids[channel_end] == self._channel_end)
-        elif prefilled_thinking:
-            # After a tool response, the canonical generation prompt already
-            # ends with ``<|channel>thought\n``. The sampled completion therefore
-            # starts with the thought body and contains only the closing
-            # ``<channel|>`` marker. The supplied prompt identifies this
-            # continuation, including when it truncates before the closer.
-            channel_end = thought_end(0)
-            if channel_end != -1:
-                reasoning = self._decode(ids[:channel_end]).strip()
-                cursor = channel_end + int(ids[channel_end] == self._channel_end)
-            else:
-                return ParsedResponse(
-                    content="",
-                    reasoning_content=self._decode(ids).strip(),
-                    reasoning_complete=False,
-                )
-
         tool_calls: list[ParsedToolCall] = []
+        cursor = 0
         while cursor < len(ids):
-            try:
-                start = ids.index(self._tool_call_start, cursor)
-            except ValueError:
-                content_ids.extend(ids[cursor:])
-                break
-            content_ids.extend(ids[cursor:start])
-            try:
-                call_end = ids.index(self._tool_call_end, start + 1)
-            except ValueError:
-                raw = self._decode(ids[start + 1 :]).strip()
+            token, start = ids[cursor], cursor
+            cursor += 1
+            if token == self._channel_start:
+                thinking = True
+                thoughts.append([])
+            elif token == self._channel_end:
+                thinking = False
+            elif token == self._tool_call_start and not (
+                # A thought that is closed later has only quoted this call.
+                thinking and self._channel_end in ids[cursor:]
+            ):
+                thinking = False
+                closed = self._tool_call_end in ids[cursor:]
+                call_end = ids.index(self._tool_call_end, cursor) if closed else None
+                raw = self._decode(ids[cursor:call_end]).strip()
+                cursor = len(ids) if call_end is None else call_end + 1
+                span = (base_offset + start, base_offset + cursor)
                 tool_calls.append(
-                    ParsedToolCall(
+                    self._parse_tool_call(raw, span, tools)
+                    if closed
+                    else ParsedToolCall(
                         raw=raw,
-                        token_span=(base_offset + start, base_offset + len(ids)),
+                        token_span=span,
                         status=ToolCallParseStatus.UNCLOSED_BLOCK,
                     )
                 )
-                break
-            raw = self._decode(ids[start + 1 : call_end]).strip()
-            tool_calls.append(
-                self._parse_tool_call(
-                    raw,
-                    (base_offset + start, base_offset + call_end + 1),
-                    tools,
-                )
-            )
-            cursor = call_end + 1
+            else:
+                (thoughts[-1] if thinking else content_ids).append(token)
 
+        texts = [self._decode(thought) for thought in thoughts]
+        # The label of a thought that the prompt has opened is in the prompt.
+        for i in range(int(continues_thought), len(texts)):
+            texts[i] = (
+                "" if texts[i] == "thought" else texts[i].removeprefix("thought\n")
+            )
         return ParsedResponse(
             content=self._decode(content_ids).strip(),
-            reasoning_content=reasoning,
+            reasoning_content="".join(texts).strip() if thoughts else None,
             tool_calls=tool_calls,
+            reasoning_complete=not thinking,
         )
 
     def get_stop_token_ids(self) -> list[int]:
         return [self._turn_end, self._tool_response_start, self._eos]
 
-    def bridge_to_next_turn(
+    def _bridge(
         self,
         previous_prompt_ids: list[int],
         previous_completion_ids: list[int],
         new_messages: list[Message],
         *,
         tools: list[ToolSpec] | None = None,
-        previous_multi_modal_data: MultiModalData | None = None,
-        process_multimodal: bool = True,
     ) -> RenderedTokens | None:
-        if (
-            not previous_prompt_ids
-            or not new_messages
-            or reject_assistant_in_extension(new_messages)
-        ):
-            return None
-
-        boundary = scan_reasoning(
-            self._tokenizer,
-            previous_completion_ids,
-            prompt_ids=previous_prompt_ids,
-            stop_ids=set(self.get_stop_token_ids()),
-            tool_start_id=self._tool_call_start,
-            tool_start_closes_reasoning=True,
-            initial_only=False,
-            open_id=self._channel_start,
-            close_id=self._channel_end,
-            open_marker="<|channel>thought",
-            close_marker="<channel|>",
+        parsed = self.parse_response(
+            previous_completion_ids, tools=tools, prompt_ids=previous_prompt_ids
         )
-        if boundary.is_open:
+        if not parsed.reasoning_complete:
             if any(t in self.get_stop_token_ids() for t in previous_completion_ids):
                 return None
             previous_completion_ids = [*previous_completion_ids, self._channel_end]
@@ -1168,37 +955,15 @@ class Gemma4Renderer(TokenRenderer):
         if previous_ids is None or previous_ids[-1] == self._eos:
             return None
 
-        em = BufferedTokenStream(
-            self._tokenizer,
-            previous_ids,
-            previous_multi_modal_data,
-        )
-        em.raw_media = not process_multimodal
+        em = BufferedTokenStream(self._tokenizer, previous_ids)
 
         if previous_ids[-1] == self._tool_response_start:
             if any(message.get("role") != "tool" for message in new_messages):
                 return None
-            parsed_calls = [
-                call
-                for call in self.parse_response(
-                    previous_completion_ids, tools=tools, prompt_ids=previous_prompt_ids
-                ).tool_calls
-                if call.name
-            ]
-            if not parsed_calls and any(not m.get("name") for m in new_messages):
-                return None
             for i, message in enumerate(new_messages):
-                name = message.get("name")
-                if not name:
-                    if len(parsed_calls) == len(new_messages):
-                        name = parsed_calls[i].name
-                    elif len(parsed_calls) == 1:
-                        name = parsed_calls[0].name
-                    else:
-                        return None
                 self._emit_tool_response_body(
                     em,
-                    str(name),
+                    str(message["name"]),
                     message.get("content"),
                     i,
                     emit_start=i > 0,

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 
+from renderers.media import text_of
 from renderers.reasoning import scan_reasoning, prompt_ends_in_reasoning
 
 from renderers.base import (
@@ -24,10 +25,10 @@ from renderers.base import (
     RenderedTokens,
     ToolSpec,
     Tokenizer,
-    reject_assistant_in_extension,
     resolve_thinking_retention,
     should_rerender_for_thinking_retention,
     trim_to_turn_close,
+    name_and_arguments,
 )
 from renderers.configs import KimiK2RendererConfig
 from renderers.parsing import parse_kimi_k2
@@ -45,6 +46,8 @@ class KimiK2Renderer(TokenRenderer):
     stored for protocol uniformity with the rest of the renderer family
     but have no effect on the byte-level output.
     """
+
+    writes_thinking_as_text = True
 
     @property
     def is_prefix_stable(self) -> bool:
@@ -107,16 +110,13 @@ class KimiK2Renderer(TokenRenderer):
 
         return messages, -1
 
-    def render(
+    def _render_messages(
         self,
         messages: list[Message],
         *,
         tools: list[ToolSpec] | None = None,
         add_generation_prompt: bool = False,
     ) -> RenderedTokens:
-        if not messages:
-            raise ValueError("No messages provided.")
-
         # Preserve the caller's list — ``message_roles`` and per-token
         # attribution refer to this frame (not the post-normalisation
         # list that includes auto-injected system / tool_declare).
@@ -178,21 +178,7 @@ class KimiK2Renderer(TokenRenderer):
 
         for i, msg in enumerate(messages):
             role = msg.get("role", "")
-            content = msg.get("content") or ""
-            if not isinstance(content, str):
-                # Flatten list content to text
-                parts: list[str] = []
-                for part in content:
-                    if isinstance(part, dict):
-                        if part.get("type") == "text":
-                            parts.append(part.get("text", ""))
-                        elif part.get("type") == "thinking":
-                            parts.append(
-                                "<think>" + part.get("thinking", "") + "</think>"
-                            )
-                    elif isinstance(part, str):
-                        parts.append(part)
-                content = "".join(parts)
+            content = text_of(msg["content"])
 
             oi = orig_idx(i)
             # Auto-injected system / tool_declare messages have ``oi == -1``.
@@ -298,7 +284,7 @@ class KimiK2Renderer(TokenRenderer):
     def get_stop_token_ids(self) -> list[int]:
         return [self._im_end]
 
-    def bridge_to_next_turn(
+    def _bridge(
         self,
         previous_prompt_ids: list[int],
         previous_completion_ids: list[int],
@@ -306,13 +292,6 @@ class KimiK2Renderer(TokenRenderer):
         *,
         tools: list[ToolSpec] | None = None,
     ) -> RenderedTokens | None:
-        if (
-            not previous_prompt_ids
-            or not new_messages
-            or reject_assistant_in_extension(new_messages)
-        ):
-            return None
-
         boundary = scan_reasoning(
             self._tokenizer,
             previous_completion_ids,
@@ -349,20 +328,7 @@ class KimiK2Renderer(TokenRenderer):
 
         for i, msg in enumerate(new_messages):
             role = msg.get("role")
-            content = msg.get("content") or ""
-            if not isinstance(content, str):
-                parts: list[str] = []
-                for part in content:
-                    if isinstance(part, dict):
-                        if part.get("type") == "text":
-                            parts.append(part.get("text", ""))
-                        elif part.get("type") == "thinking":
-                            parts.append(
-                                "<think>" + part.get("thinking", "") + "</think>"
-                            )
-                    elif isinstance(part, str):
-                        parts.append(part)
-                content = "".join(parts)
+            content = text_of(msg["content"])
 
             if role == "user":
                 out.special(self._im_user, i)
@@ -433,13 +399,8 @@ class KimiK2Renderer(TokenRenderer):
                 is_content=True,
             )
             for tc in tool_calls:
-                func = tc.get("function") or tc
-                arguments = func.get("arguments", {})
-                args_str = (
-                    json.dumps(arguments, ensure_ascii=False)
-                    if not isinstance(arguments, str)
-                    else arguments
-                )
+                _, arguments = name_and_arguments(tc)
+                args_str = json.dumps(arguments, ensure_ascii=False)
                 # The Jinja template emits ``tool_call['id']`` verbatim —
                 # empty when missing. Round-trip parseability requires the
                 # caller to provide an id in ``functions.{name}:{idx}`` form

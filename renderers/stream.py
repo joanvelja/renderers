@@ -4,68 +4,42 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
-from typing import Any
+from typing import Any, Literal
 
 from renderers.base import (
     MediaPlaceholder,
     Message,
-    MultiModalData,
-    PlaceholderRange,
     RenderedTokens,
     Tokenizer,
     ToolSpec,
-    _raw_media_data,
     attribute_message_segments,
     attribute_text_segments,
     extract_message_tool_names,
+    message_reasoning,
+    reject_assistant_in_extension,
 )
+from renderers.media import media_kind
 
 
 class _Tokens:
-    raw_media = False
-    """Whether to emit one token per image or clip, without processing it."""
-
-    def __init__(
-        self,
-        tokenizer: Tokenizer,
-        previous_ids: Sequence[int] = (),
-        previous_media: MultiModalData | None = None,
-    ) -> None:
+    def __init__(self, tokenizer: Tokenizer, previous_ids: Sequence[int] = ()) -> None:
         """Start after ``previous_ids``, the tokens a bridge continues.
 
         Nothing is known about those: they belong to no message, and count
-        neither as sampled nor as content. ``previous_media`` is copied.
+        neither as sampled nor as content.
         """
         n = len(previous_ids)
-        media = previous_media or MultiModalData()
         self._tokenizer = tokenizer
         self.token_ids: list[int] = list(previous_ids)
         self.message_indices: list[int] = [-1] * n
         self.sampled_mask: list[bool] = [False] * n
         self.is_content: list[bool] = [False] * n
         self._content_known = True
-        self._placeholders: list[MediaPlaceholder] = []
-        self._media = MultiModalData(
-            mm_hashes={k: list(v) for k, v in media.mm_hashes.items()},
-            mm_placeholders={k: list(v) for k, v in media.mm_placeholders.items()},
-            mm_items={k: list(v) for k, v in media.mm_items.items()},
-        )
+        self._media: list[MediaPlaceholder] = []
 
-    def add_media(
-        self, modality: str, media_hash: str, item: dict[str, Any], *, tokens: int
-    ) -> None:
-        """Record an image or audio clip. The last ``tokens`` tokens stand for it."""
-        media, offset = self._media, len(self.token_ids) - tokens
-        media.mm_hashes.setdefault(modality, []).append(media_hash)
-        media.mm_placeholders.setdefault(modality, []).append(
-            PlaceholderRange(offset=offset, length=tokens)
-        )
-        media.mm_items.setdefault(modality, []).append(item)
-
-    def add_placeholder(self, kind: str, part: Mapping[str, Any]) -> None:
-        """Record unprocessed media. The last token stands for it."""
-        offset = len(self.token_ids) - 1
-        self._placeholders.append(MediaPlaceholder(kind, offset, part))
+    def add_media(self, kind: str, part: Mapping[str, Any]) -> None:
+        """Record an image, audio clip or video. The last token stands for it."""
+        self._media.append(MediaPlaceholder(kind, len(self.token_ids) - 1, part))
 
     def rendered(self, messages: list[Message]) -> RenderedTokens:
         return RenderedTokens(
@@ -75,10 +49,7 @@ class _Tokens:
             is_content=self.is_content if self._content_known else [],
             message_roles=[m.get("role") or "" for m in messages],
             message_tool_names=extract_message_tool_names(messages),
-            multi_modal_data=_raw_media_data(
-                self._placeholders, None if self._media.is_empty() else self._media
-            ),
-            media=self._placeholders,
+            media=self._media,
         )
 
 
@@ -94,7 +65,6 @@ class TokenStream(_Tokens):
         self,
         tokenizer: Tokenizer,
         previous_ids: Sequence[int] = (),
-        previous_media: MultiModalData | None = None,
         *,
         encode: Callable[[str], list[int]] | None = None,
         overlap_is_content: bool = False,
@@ -102,7 +72,7 @@ class TokenStream(_Tokens):
         """``encode`` replaces plain encoding without special tokens.
         ``overlap_is_content`` is the default for :meth:`segments`.
         """
-        super().__init__(tokenizer, previous_ids, previous_media)
+        super().__init__(tokenizer, previous_ids)
         self._encode = encode or partial(tokenizer.encode, add_special_tokens=False)
         self._overlap_is_content = overlap_is_content
         self._short_texts: dict[str, list[int]] = {}
@@ -198,13 +168,8 @@ class BufferedTokenStream(_Tokens):
     doesn't split it.
     """
 
-    def __init__(
-        self,
-        tokenizer: Tokenizer,
-        previous_ids: Sequence[int] = (),
-        previous_media: MultiModalData | None = None,
-    ) -> None:
-        super().__init__(tokenizer, previous_ids, previous_media)
+    def __init__(self, tokenizer: Tokenizer, previous_ids: Sequence[int] = ()) -> None:
+        super().__init__(tokenizer, previous_ids)
         self._segments: list[tuple[str, bool]] = []
         self._segments_sampled = False
         self._msg_idx = -1
@@ -249,10 +214,69 @@ class BufferedTokenStream(_Tokens):
         self.is_content.append(is_content)
 
 
+# The parts that vLLM reads as text, and the key of their text.
+_TEXT_KEYS = {
+    "text": "text",
+    "input_text": "text",
+    "output_text": "text",
+    "refusal": "refusal",
+}
+
+
+def _with_tool_names(
+    results: list[Message], names: list[str | None], ids: Sequence[str] | None
+) -> list[Message] | None:
+    """Add the name of the tool to each result, or decline with ``None``.
+
+    ``names`` and ``ids`` are those of the calls. Without ids, the name is only
+    known if all calls are to the same tool.
+    """
+    by_id = dict(zip(ids, names)) if ids and len(ids) == len(names) else {}
+    only = names[0] if len(set(names)) == 1 else None
+    named = []
+    for message in results:
+        if message.get("role") == "tool" and not message.get("name"):
+            id_ = message.get("tool_call_id")
+            name = by_id.get(id_) if id_ and ids is not None else only
+            # Formats differ on whether an empty name counts as one.
+            if not name or message.get("name") is not None:
+                return None
+            message = {**message, "name": name}
+        named.append(message)
+    return named
+
+
 class TokenRenderer:
-    """Base class of the hand-written renderers."""
+    """Base class of the hand-written renderers.
+
+    A renderer implements ``_render_messages`` and ``_bridge``. Both get at least
+    one message, and ``_bridge`` gets none of the assistant's.
+    """
+
+    # vLLM's name for what the model's chat template reads: ``"string"``, or
+    # ``"openai"`` for lists of parts, too. ``None`` if the model has no template
+    # and its own encoder reads the messages as they are.
+    content_format: Literal["string", "openai"] | None = "openai"
+
+    # The media that messages can have (``"image"``, ``"video"`` and ``"audio"``), and
+    # whose messages.
+    media_kinds: tuple[str, ...] = ()
+    media_roles: tuple[str, ...] = ("user", "tool")
+
+    # Whether a ``thinking`` part goes into the text, in think tags, because the
+    # template doesn't read ``reasoning_content``.
+    writes_thinking_as_text = False
+
+    # Whether the bridge needs the ids of the previous calls, because the template
+    # sorts the results like the calls, or because it writes the name of the tool.
+    supports_previous_tool_call_ids = False
+
+    # Whether a tool result has the name of the tool. Clients often leave it out.
+    names_tool_results = False
 
     _tokenizer: Tokenizer
+    # ``bridge_to_next_turn`` without ``previous_tool_call_ids`` if unsupported.
+    _bridge: Callable[..., RenderedTokens | None]
 
     def render(
         self,
@@ -261,7 +285,131 @@ class TokenRenderer:
         tools: list[ToolSpec] | None = None,
         add_generation_prompt: bool = False,
     ) -> RenderedTokens:
+        if not messages:
+            raise ValueError("No messages provided.")
+        return self._render_messages(
+            self._as_vllm_does(messages),
+            tools=tools,
+            add_generation_prompt=add_generation_prompt,
+        )
+
+    def _as_vllm_does(self, messages: list[Message]) -> list[Message]:
+        """The messages as vLLM passes them to a chat template.
+
+        Null content is empty. Several text parts are joined with newlines in a tool
+        result, and in every message if the template doesn't know parts
+        (``"string"``). In that case vLLM drops empty parts first.
+
+        So content is a string, or a list of ``{"type": "text", "text": ...}`` and
+        media that the model can read. Everything else is an error.
+        """
+        if self.content_format is None:
+            return messages
+        changed = []
+        for message in messages:
+            content = message.get("content")
+            message = message.copy()
+            if content is None:
+                message["content"] = ""
+            elif isinstance(content, list):
+                self._set_parts(message, content)
+            elif not isinstance(content, str) and message.get("role") != "tool":
+                raise ValueError(f"Unexpected content: {content!r}")
+            changed.append(message)
+        return changed
+
+    def _set_parts(self, message: Message, content: list[Any]) -> None:
+        role = message.get("role")
+        parts, thinking = self._read_parts(role, content)
+        if thinking and message_reasoning(message) is None:
+            message["reasoning_content"] = thinking
+        texts = [part["text"] for part in parts if part.get("type") == "text"]
+        if self.content_format == "string":
+            texts = [text for text in texts if text]
+        elif role != "tool" or len(texts) < len(parts):
+            message["content"] = parts
+            return
+        message["content"] = "\n".join(texts)
+
+    def _read_parts(
+        self, role: str | None, content: list[Any]
+    ) -> tuple[list[Any], str]:
+        """The text parts and media of a message, and its reasoning."""
+        parts: list[Any] = []
+        thinking = ""
+        before = ""  # think tags that go before the next text
+        for part in content:
+            if isinstance(part, str):
+                part = {"type": "text", "text": part}
+            if not isinstance(part, Mapping):
+                raise ValueError(f"Unexpected content part: {part!r}")
+            kind = part.get("type") or "text"
+            if (media := media_kind(part)) is not None:
+                if media not in self.media_kinds or role not in self.media_roles:
+                    raise NotImplementedError(
+                        f"{type(self).__name__} does not support {media} parts"
+                        f" in {role} messages"
+                    )
+                parts.append(part)
+            elif kind == "thinking" and role == "assistant":
+                if self.writes_thinking_as_text:
+                    before += f"<think>{part.get('thinking') or ''}</think>"
+                else:
+                    thinking += part.get("thinking") or ""
+            elif (key := _TEXT_KEYS.get(kind)) in part:
+                if part[key] is not None:
+                    parts.append({"type": "text", "text": before + part[key]})
+                    before = ""
+            else:
+                raise ValueError(f"Unexpected content part: {part!r}")
+        if before:
+            parts.append({"type": "text", "text": before})
+        return parts, thinking
+
+    def _render_messages(
+        self,
+        messages: list[Message],
+        *,
+        tools: list[ToolSpec] | None = None,
+        add_generation_prompt: bool = False,
+    ) -> RenderedTokens:
         raise NotImplementedError
+
+    def bridge_to_next_turn(
+        self,
+        previous_prompt_ids: list[int],
+        previous_completion_ids: list[int],
+        new_messages: list[Message],
+        *,
+        tools: list[ToolSpec] | None = None,
+        previous_tool_call_ids: Sequence[str] | None = None,
+    ) -> RenderedTokens | None:
+        """Add messages to the tokens of the previous turn, or decline with ``None``."""
+        if (
+            not previous_prompt_ids
+            or not new_messages
+            or reject_assistant_in_extension(new_messages)
+        ):
+            return None
+        kwargs: dict[str, Any] = {"tools": tools}
+        if self.names_tool_results:
+            if any(m.get("role") == "tool" and not m.get("name") for m in new_messages):
+                previous = self.parse_response(
+                    previous_completion_ids, tools=tools, prompt_ids=previous_prompt_ids
+                )
+                names = [call.name for call in previous.tool_calls]
+                named = _with_tool_names(new_messages, names, previous_tool_call_ids)
+                if named is None:
+                    return None
+                new_messages = named
+        elif self.supports_previous_tool_call_ids:
+            kwargs["previous_tool_call_ids"] = previous_tool_call_ids
+        return self._bridge(
+            previous_prompt_ids,
+            previous_completion_ids,
+            self._as_vllm_does(new_messages),
+            **kwargs,
+        )
 
     def render_ids(
         self,

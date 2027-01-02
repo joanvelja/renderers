@@ -27,25 +27,24 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from renderers.media import text_of
 from renderers.reasoning import scan_reasoning, prompt_ends_in_reasoning
 
 from renderers.base import (
     Message,
     ParsedResponse,
     RenderedTokens,
-    ToolSpec,
     Tokenizer,
-    _content_mask_or_empty,
-    _get_offset_tokenizer,
-    _infer_offsets_from_decode,
-    attribute_text_segments,
-    extract_message_tool_names,
-    reject_assistant_in_extension,
+    ToolSpec,
+    message_reasoning,
     resolve_thinking_retention,
     should_rerender_for_thinking_retention,
+    system_messages_first,
+    name_and_arguments,
 )
 from renderers.configs import Hy3RendererConfig, ResolvedThinkingRetention
 from renderers.parsing import parse_hy3
+from renderers.stream import TokenRenderer, TokenStream
 
 # Special-token strings, constructed exactly as the Jinja template does
 # (``'<｜hy_eos{}｜>'.format(':opensource')`` etc.) so ``convert_tokens_to_ids``
@@ -73,7 +72,7 @@ _TOOL_RESPONSE = f"<tool_response{_HYTK}>"
 _TOOL_RESPONSE_END = f"</tool_response{_HYTK}>"
 
 
-class Hy3Renderer:
+class Hy3Renderer(TokenRenderer):
     """Deterministic message → token renderer for Tencent Hy3 models."""
 
     @property
@@ -152,36 +151,6 @@ class Hy3Renderer:
         implied = "all" if self._preserved_thinking_for(tools) else "tool_cycle"
         return resolve_thinking_retention(self.config, implied)
 
-    def _token_id(self, token: str) -> int:
-        tid = self._tokenizer.convert_tokens_to_ids(token)
-        assert isinstance(tid, int) and tid != self._tokenizer.unk_token_id, (
-            f"Special token {token!r} not found in tokenizer vocabulary"
-        )
-        return tid
-
-    def _encode(self, text: str) -> list[int]:
-        if not text:
-            return []
-        return self._tokenizer.encode(text, add_special_tokens=False)
-
-    @staticmethod
-    def _visible_text(content: Any) -> str:
-        """Mirror the template's ``visible_text`` macro: string verbatim, list
-        of text parts concatenated, ``None`` → empty string."""
-        if content is None:
-            return ""
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            parts: list[str] = []
-            for item in content:
-                if isinstance(item, str):
-                    parts.append(item)
-                elif isinstance(item, dict) and item.get("type") == "text":
-                    parts.append(item.get("text", ""))
-            return "".join(parts)
-        return str(content)
-
     @staticmethod
     def _last_user_index(messages: list[Message]) -> int:
         for i in range(len(messages) - 1, -1, -1):
@@ -190,13 +159,12 @@ class Hy3Renderer:
         return -1
 
     def _reasoning_content(self, msg: Message) -> str | None:
-        rc = msg.get("reasoning_content")
-        if isinstance(rc, str):
-            return rc
-        rc = msg.get("reasoning")
-        if isinstance(rc, str):
-            return rc
-        return None
+        reasoning = message_reasoning(msg)
+        return reasoning if isinstance(reasoning, str) else None
+
+    def render_order(self, messages: list[Message]) -> list[int]:
+        """See :func:`renderers.render_order`."""
+        return system_messages_first(messages)
 
     def _tools_instruction_block(self, tools: list[ToolSpec], has_system: bool) -> str:
         """Build the ``# Tools`` instruction blob (all scaffold).
@@ -238,136 +206,28 @@ class Hy3Renderer:
         )
         return s
 
-    def _attribute_segments(
-        self, segments: list[tuple[str, bool, int]]
-    ) -> list[tuple[int, bool, int]]:
-        """Tokenize concatenated ``(text, is_content, msg_idx)`` segments as one
-        BPE pass, attributing each token to its source segment via offset
-        mapping. Generalises :func:`attribute_text_segments` with a message
-        index — needed where a system blob abuts the tools block with no
-        special-token boundary between them.
-        """
-        segments = [s for s in segments if s[0]]
-        if not segments:
-            return []
-        full_text = "".join(text for text, _, _ in segments)
-        offset_tokenizer = _get_offset_tokenizer(self._tokenizer)
-        if offset_tokenizer is None:
-            token_ids = self._encode(full_text)
-            offsets = _infer_offsets_from_decode(
-                self._tokenizer,
-                token_ids,
-                full_text,
-            )
-            if offsets is None:
-                # Token IDs remain exact even when a lossy decoder prevents
-                # reconstructing boundaries. Associate the opaque joined run
-                # with a contributing caller system message rather than
-                # silently classifying its body as global scaffold.
-                fallback_idx = next(
-                    (msg_idx for text, _, msg_idx in segments if text and msg_idx >= 0),
-                    -1,
-                )
-                return [(token_id, False, fallback_idx) for token_id in token_ids]
-            has_content_attribution = False
-        else:
-            encoding = offset_tokenizer(
-                full_text,
-                add_special_tokens=False,
-                return_offsets_mapping=True,
-            )
-            token_ids = list(encoding["input_ids"])
-            offsets = list(encoding["offset_mapping"])
-            has_content_attribution = True
-
-        spans: list[tuple[int, int, bool, int]] = []
-        pos = 0
-        for text, is_content, msg_idx in segments:
-            spans.append((pos, pos + len(text), is_content, msg_idx))
-            pos += len(text)
-        total_len = pos
-
-        out: list[tuple[int, bool, int]] = []
-        last = (
-            spans[-1][2] if has_content_attribution else False,
-            spans[-1][3],
-        )
-        for tok_id, (start, _end) in zip(token_ids, offsets):
-            attr = last
-            if start < total_len:
-                for seg_start, seg_end, seg_is_content, seg_idx in spans:
-                    if seg_start <= start < seg_end:
-                        attr = (
-                            seg_is_content if has_content_attribution else False,
-                            seg_idx,
-                        )
-                        break
-            out.append((tok_id, attr[0], attr[1]))
-        return out
-
     # ── render ───────────────────────────────────────────────────────
 
-    def render(
+    def _render_messages(
         self,
         messages: list[Message],
         *,
         tools: list[ToolSpec] | None = None,
         add_generation_prompt: bool = False,
     ) -> RenderedTokens:
-        if not messages:
-            raise ValueError("No messages provided.")
-
         # fallback_strategy="reasoning_toolcall_retry" suppresses the gen prompt.
         if self._force_no_gen_prompt:
             add_generation_prompt = False
 
-        tokens: list[int] = []
-        indices: list[int] = []
-        sampled: list[bool] = []
-        content_mask: list[bool] = []
-
-        def emit_special(
-            token_id: int, msg_idx: int, *, is_sampled: bool, is_content: bool
-        ) -> None:
-            tokens.append(token_id)
-            indices.append(msg_idx)
-            sampled.append(is_sampled)
-            content_mask.append(is_content)
-
-        def emit_text(
-            text: str, msg_idx: int, *, is_sampled: bool, is_content: bool
-        ) -> None:
-            ids = self._encode(text)
-            tokens.extend(ids)
-            indices.extend([msg_idx] * len(ids))
-            sampled.extend([is_sampled] * len(ids))
-            content_mask.extend([is_content] * len(ids))
-
-        def emit_text_segments(
-            segments: list[tuple[str, bool]], msg_idx: int, *, is_sampled: bool
-        ) -> None:
-            for tok_id, is_content in attribute_text_segments(
-                self._tokenizer, segments
-            ):
-                tokens.append(tok_id)
-                indices.append(msg_idx)
-                sampled.append(is_sampled)
-                content_mask.append(is_content)
-
-        def emit_attributed(segments: list[tuple[str, bool, int]]) -> None:
-            for tok_id, is_content, msg_idx in self._attribute_segments(segments):
-                tokens.append(tok_id)
-                indices.append(msg_idx)
-                sampled.append(False)
-                content_mask.append(is_content)
+        out = TokenStream(self._tokenizer)
 
         preserved = self._preserved_thinking_for(tools)
 
         # ── Header: bos + aggregated system + reasoning marker / tools ──
-        emit_special(self._bos, -1, is_sampled=False, is_content=False)
+        out.special(self._bos)
 
         system_segments = [
-            (self._visible_text(m.get("content")), True, i)
+            (text_of(m["content"]), True, i)
             for i, m in enumerate(messages)
             if m.get("role") == "system"
         ]
@@ -375,16 +235,11 @@ class Hy3Renderer:
 
         if tools:
             tools_text = self._tools_instruction_block(tools, has_system)
-            emit_attributed(system_segments + [(tools_text, False, -1)])
+            out.message_segments(system_segments + [(tools_text, False, -1)])
         else:
-            emit_attributed(system_segments)
-            emit_special(self._reasoning_mode, -1, is_sampled=False, is_content=False)
-            emit_text(
-                "reasoning_effort:" + self._reasoning_effort,
-                -1,
-                is_sampled=False,
-                is_content=False,
-            )
+            out.message_segments(system_segments)
+            out.special(self._reasoning_mode)
+            out.text("reasoning_effort:" + self._reasoning_effort)
 
         last_ui = self._last_user_index(messages)
         n = len(messages)
@@ -399,30 +254,20 @@ class Hy3Renderer:
 
             if role == "user":
                 if prev_is_tool:
-                    emit_special(
-                        self._tool_responses_end, i, is_sampled=False, is_content=False
-                    )
-                emit_special(self._user, i, is_sampled=False, is_content=False)
-                emit_text(
-                    self._visible_text(msg.get("content")),
-                    i,
-                    is_sampled=False,
-                    is_content=True,
-                )
+                    out.special(self._tool_responses_end, i)
+                out.special(self._user, i)
+                out.text(text_of(msg["content"]), i, is_content=True)
                 prev_is_tool = False
 
             elif role == "assistant":
                 if prev_is_tool:
-                    emit_special(
-                        self._tool_responses_end, i, is_sampled=False, is_content=False
-                    )
+                    out.special(self._tool_responses_end, i)
                 self._render_assistant(
+                    out,
                     msg,
                     i,
                     is_last=(i == n - 1),
                     retain_thinking=self._is_training or preserved or i > last_ui,
-                    emit_special=emit_special,
-                    emit_text=emit_text,
                 )
                 prev_is_tool = False
                 # The template re-opens a <tool_responses> group only after an
@@ -433,87 +278,72 @@ class Hy3Renderer:
 
             elif role == "tool":
                 if is_tool_first:
-                    emit_special(
-                        self._tool_responses, i, is_sampled=False, is_content=False
-                    )
-                    emit_text("\n", i, is_sampled=False, is_content=False)
+                    out.special(self._tool_responses, i)
+                    out.text("\n", i)
                     is_tool_first = False
-                emit_special(self._tool_response, i, is_sampled=False, is_content=False)
-                emit_text_segments(
+                out.special(self._tool_response, i)
+                out.segments(
                     [
                         ("\n", False),
-                        (self._visible_text(msg.get("content")), True),
+                        (text_of(msg["content"]), True),
                         ("\n", False),
                     ],
                     i,
-                    is_sampled=False,
                 )
-                emit_special(
-                    self._tool_response_end, i, is_sampled=False, is_content=False
-                )
-                emit_text("\n", i, is_sampled=False, is_content=False)
+                out.special(self._tool_response_end, i)
+                out.text("\n", i)
                 prev_is_tool = True
 
         if prev_is_tool:
-            emit_special(
-                self._tool_responses_end, -1, is_sampled=False, is_content=False
-            )
+            out.special(self._tool_responses_end)
 
         # ── Generation prompt ───────────────────────────────────────────
         last_is_assistant = messages[-1].get("role") == "assistant"
         if add_generation_prompt and not last_is_assistant:
-            emit_special(self._assistant, -1, is_sampled=False, is_content=False)
-            emit_special(self._think, -1, is_sampled=False, is_content=False)
+            out.special(self._assistant)
+            out.special(self._think)
             if self._reasoning_effort == "no_think":
-                emit_special(self._think_end, -1, is_sampled=False, is_content=False)
+                out.special(self._think_end)
 
-        return RenderedTokens(
-            token_ids=tokens,
-            message_indices=indices,
-            sampled_mask=sampled,
-            is_content=_content_mask_or_empty(self._tokenizer, content_mask),
-            message_roles=[m.get("role") or "" for m in messages],
-            message_tool_names=extract_message_tool_names(messages),
-        )
+        return out.rendered(messages)
 
     def _render_assistant(
         self,
+        out: TokenStream,
         msg: Message,
         msg_idx: int,
         *,
         is_last: bool,
         retain_thinking: bool,
-        emit_special,
-        emit_text,
     ) -> None:
         # Invariant on assistant tokens: ``is_content == sampled_mask``.
         # The ``<｜hy_Assistant｜>`` opener and the ``<think>`` opener are both
         # generation-prompt scaffold (never sampled). ``</think>`` and any
         # reasoning body are sampled only in low/high mode; content, tool
         # calls and the closing ``<｜hy_eos｜>`` are always sampled.
-        emit_special(self._assistant, msg_idx, is_sampled=False, is_content=False)
+        out.special(self._assistant, msg_idx)
 
-        visible = self._visible_text(msg.get("content"))
+        visible = text_of(msg["content"])
         tool_calls = msg.get("tool_calls") or []
 
         # Raw passthrough for a trailing non-tool assistant (prefill /
         # continuation): no ``<think>`` wrap, no ``<｜hy_eos｜>`` — just the
         # bare visible content (template lines 186-187).
         if self._raw_last_assistant and is_last and not tool_calls:
-            emit_text(visible, msg_idx, is_sampled=True, is_content=True)
+            out.text(visible, msg_idx, is_sampled=True, is_content=True)
             return
 
-        emit_special(self._think, msg_idx, is_sampled=False, is_content=False)
+        out.special(self._think, msg_idx)
 
         rc = self._reasoning_content(msg)
         if retain_thinking and rc is not None:
-            emit_text(
+            out.text(
                 rc,
                 msg_idx,
                 is_sampled=self._think_is_sampled,
                 is_content=self._think_is_sampled,
             )
-        emit_special(
+        out.special(
             self._think_end,
             msg_idx,
             is_sampled=self._think_is_sampled,
@@ -521,76 +351,47 @@ class Hy3Renderer:
         )
 
         if tool_calls:
-            emit_text(visible, msg_idx, is_sampled=True, is_content=True)
-            emit_special(self._tool_calls, msg_idx, is_sampled=True, is_content=True)
-            emit_text("\n", msg_idx, is_sampled=True, is_content=True)
+            out.text(visible, msg_idx, is_sampled=True, is_content=True)
+            out.special(self._tool_calls, msg_idx, is_sampled=True, is_content=True)
+            out.text("\n", msg_idx, is_sampled=True, is_content=True)
             for tc in tool_calls:
-                self._emit_tool_call(tc, msg_idx, emit_special, emit_text)
-            emit_special(
-                self._tool_calls_end, msg_idx, is_sampled=True, is_content=True
-            )
-            emit_special(self._eos, msg_idx, is_sampled=True, is_content=True)
+                self._emit_tool_call(out, tc, msg_idx)
+            out.special(self._tool_calls_end, msg_idx, is_sampled=True, is_content=True)
+            out.special(self._eos, msg_idx, is_sampled=True, is_content=True)
         else:
-            emit_text(visible, msg_idx, is_sampled=True, is_content=True)
+            out.text(visible, msg_idx, is_sampled=True, is_content=True)
             # Final assistant keeps its close only under is_training; otherwise
             # a terminal assistant is left open (template lines 188-192).
             if not is_last or self._is_training:
-                emit_special(self._eos, msg_idx, is_sampled=True, is_content=True)
+                out.special(self._eos, msg_idx, is_sampled=True, is_content=True)
 
-    def _emit_tool_call(self, tc: Any, msg_idx: int, emit_special, emit_text) -> None:
-        func = tc.get("function") or tc
-        name = func.get("name", "")
-        arguments = func.get("arguments", {})
+    def _emit_tool_call(self, out: TokenStream, tc: Any, msg_idx: int) -> None:
+        name, arguments = name_and_arguments(tc)
 
-        emit_special(self._tool_call, msg_idx, is_sampled=True, is_content=True)
-        emit_text(name, msg_idx, is_sampled=True, is_content=True)
-        emit_special(self._tool_sep, msg_idx, is_sampled=True, is_content=True)
-        emit_text("\n", msg_idx, is_sampled=True, is_content=True)
+        out.special(self._tool_call, msg_idx, is_sampled=True, is_content=True)
+        out.text(name, msg_idx, is_sampled=True, is_content=True)
+        out.special(self._tool_sep, msg_idx, is_sampled=True, is_content=True)
+        out.text("\n", msg_idx, is_sampled=True, is_content=True)
 
-        # OpenAI canonical form serialises ``arguments`` as a JSON string;
-        # parse it so per-argument rendering still fires.
-        if isinstance(arguments, str):
-            try:
-                arguments = json.loads(arguments)
-            except json.JSONDecodeError:
-                arguments = {}
-        if isinstance(arguments, dict):
-            for key, value in arguments.items():
-                emit_special(self._arg_key, msg_idx, is_sampled=True, is_content=True)
-                emit_text(key, msg_idx, is_sampled=True, is_content=True)
-                emit_special(
-                    self._arg_key_end, msg_idx, is_sampled=True, is_content=True
+        for key, value in arguments.items():
+            out.special(self._arg_key, msg_idx, is_sampled=True, is_content=True)
+            out.text(key, msg_idx, is_sampled=True, is_content=True)
+            out.special(self._arg_key_end, msg_idx, is_sampled=True, is_content=True)
+            out.text("\n", msg_idx, is_sampled=True, is_content=True)
+            out.special(self._arg_value, msg_idx, is_sampled=True, is_content=True)
+            if isinstance(value, str):
+                out.text(value, msg_idx, is_sampled=True, is_content=True)
+            else:
+                out.text(
+                    json.dumps(value, ensure_ascii=False),
+                    msg_idx,
+                    is_sampled=True,
+                    is_content=True,
                 )
-                emit_text("\n", msg_idx, is_sampled=True, is_content=True)
-                emit_special(self._arg_value, msg_idx, is_sampled=True, is_content=True)
-                if isinstance(value, str):
-                    emit_text(value, msg_idx, is_sampled=True, is_content=True)
-                else:
-                    emit_text(
-                        json.dumps(value, ensure_ascii=False),
-                        msg_idx,
-                        is_sampled=True,
-                        is_content=True,
-                    )
-                emit_special(
-                    self._arg_value_end, msg_idx, is_sampled=True, is_content=True
-                )
-                emit_text("\n", msg_idx, is_sampled=True, is_content=True)
-        emit_special(self._tool_call_end, msg_idx, is_sampled=True, is_content=True)
-        emit_text("\n", msg_idx, is_sampled=True, is_content=True)
-
-    def render_ids(
-        self,
-        messages: list[Message],
-        *,
-        tools: list[ToolSpec] | None = None,
-        add_generation_prompt: bool = False,
-    ) -> list[int]:
-        return self.render(
-            messages,
-            tools=tools,
-            add_generation_prompt=add_generation_prompt,
-        ).token_ids
+            out.special(self._arg_value_end, msg_idx, is_sampled=True, is_content=True)
+            out.text("\n", msg_idx, is_sampled=True, is_content=True)
+        out.special(self._tool_call_end, msg_idx, is_sampled=True, is_content=True)
+        out.text("\n", msg_idx, is_sampled=True, is_content=True)
 
     # ── parse ────────────────────────────────────────────────────────
 
@@ -611,11 +412,7 @@ class Hy3Renderer:
             tool_calls_id=self._tool_calls,
             tool_call_id=self._tool_call,
             tool_call_end_id=self._tool_call_end,
-            tool_sep_id=self._tool_sep,
-            arg_key_id=self._arg_key,
-            arg_key_end_id=self._arg_key_end,
-            arg_value_id=self._arg_value,
-            arg_value_end_id=self._arg_value_end,
+            tag_suffix=":opensource",
             tools=tools,
             prefilled_thinking=prompt_ends_in_reasoning(
                 self._tokenizer,
@@ -632,7 +429,7 @@ class Hy3Renderer:
 
     # ── bridge ───────────────────────────────────────────────────────
 
-    def bridge_to_next_turn(
+    def _bridge(
         self,
         previous_prompt_ids: list[int],
         previous_completion_ids: list[int],
@@ -640,13 +437,6 @@ class Hy3Renderer:
         *,
         tools: list[ToolSpec] | None = None,
     ) -> RenderedTokens | None:
-        if (
-            not previous_prompt_ids
-            or not new_messages
-            or reject_assistant_in_extension(new_messages)
-        ):
-            return None
-
         boundary = scan_reasoning(
             self._tokenizer,
             previous_completion_ids,
@@ -688,30 +478,7 @@ class Hy3Renderer:
         if previous_ids[-1] not in (self._eos, self._tool_responses_end):
             previous_ids.append(self._eos)
 
-        ext: list[int] = []
-        ext_indices: list[int] = []
-        ext_content: list[bool] = []
-
-        def emit_special(token_id: int, msg_idx: int = -1) -> None:
-            ext.append(token_id)
-            ext_indices.append(msg_idx)
-            ext_content.append(False)
-
-        def emit_text(
-            text: str, msg_idx: int = -1, *, is_content: bool = False
-        ) -> None:
-            ids = self._encode(text)
-            ext.extend(ids)
-            ext_indices.extend([msg_idx] * len(ids))
-            ext_content.extend([is_content] * len(ids))
-
-        def emit_text_segments(segments: list[tuple[str, bool]], msg_idx: int) -> None:
-            for tok_id, is_content in attribute_text_segments(
-                self._tokenizer, segments
-            ):
-                ext.append(tok_id)
-                ext_indices.append(msg_idx)
-                ext_content.append(is_content)
+        out = TokenStream(self._tokenizer, previous_ids)
 
         # The stream above ends on eos or </tool_responses> — never inside an
         # open tool group. ``is_tool_first`` mirrors the template's state
@@ -725,12 +492,12 @@ class Hy3Renderer:
         is_tool_first = True
         for i, msg in enumerate(new_messages):
             role = msg.get("role")
-            content = self._visible_text(msg.get("content"))
+            content = text_of(msg["content"])
             if role == "user":
                 if prev_is_tool:
-                    emit_special(self._tool_responses_end, i)
-                emit_special(self._user, i)
-                emit_text(content, i, is_content=True)
+                    out.special(self._tool_responses_end, i)
+                out.special(self._user, i)
+                out.text(content, i, is_content=True)
                 prev_is_tool = False
             elif role == "system":
                 # Hy3 folds system content into the header, which the bridge
@@ -738,36 +505,26 @@ class Hy3Renderer:
                 return None
             elif role == "tool":
                 if is_tool_first:
-                    emit_special(self._tool_responses, i)
-                    emit_text("\n", i)
+                    out.special(self._tool_responses, i)
+                    out.text("\n", i)
                     is_tool_first = False
-                emit_special(self._tool_response, i)
-                emit_text_segments([("\n", False), (content, True), ("\n", False)], i)
-                emit_special(self._tool_response_end, i)
-                emit_text("\n", i)
+                out.special(self._tool_response, i)
+                out.segments([("\n", False), (content, True), ("\n", False)], i)
+                out.special(self._tool_response_end, i)
+                out.text("\n", i)
                 prev_is_tool = True
             else:
                 return None
 
         if prev_is_tool:
-            emit_special(self._tool_responses_end, -1)
+            out.special(self._tool_responses_end)
 
         # Generation prompt — suppressed under the fallback retry strategy, so
         # the extension matches a full render (which forces it off too).
         if not self._force_no_gen_prompt:
-            emit_special(self._assistant, -1)
-            emit_special(self._think, -1)
+            out.special(self._assistant)
+            out.special(self._think)
             if self._reasoning_effort == "no_think":
-                emit_special(self._think_end, -1)
+                out.special(self._think_end)
 
-        total_len = len(previous_ids) + len(ext)
-        return RenderedTokens(
-            token_ids=previous_ids + ext,
-            message_indices=[-1] * len(previous_ids) + ext_indices,
-            sampled_mask=[False] * total_len,
-            is_content=_content_mask_or_empty(
-                self._tokenizer, [False] * len(previous_ids) + ext_content
-            ),
-            message_roles=[m.get("role") or "" for m in new_messages],
-            message_tool_names=extract_message_tool_names(new_messages),
-        )
+        return out.rendered(new_messages)

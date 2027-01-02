@@ -11,48 +11,37 @@ wrapper, so every turn sampled with thinking disabled contains it — stripping
 it on re-render would make the same conversation produce different tokens
 depending on when it is rendered. See ``tests/test_disabled_thinking_stability.py``.
 
-Multimodal: the Qwen3.5 family is itself a VLM (HF tag ``image-text-to-text``;
-processor class ``Qwen3VLProcessor``). When a user/tool message carries an
-``ImagePart``, the renderer emits the same ``<|vision_start|>``+N×``<|image_pad|>``
-+``<|vision_end|>`` expansion as the HF chat template (``N =
-image_grid_thw.prod() // merge_size**2``) and ships processed pixel_values via
-``RenderedTokens.multi_modal_data``. Text-only inputs take the original fast
-path and remain byte-identical to ``apply_chat_template``.
+The Qwen3.5 family takes images as well. As in the template, an image is one
+``<|image_pad|>`` between ``<|vision_start|>`` and ``<|vision_end|>``.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Iterator
+from functools import partial
+from itertools import count
 from typing import Any
 
 from renderers.reasoning import scan_reasoning, prompt_ends_in_reasoning
 
 from renderers.base import (
     Message,
-    MultiModalData,
     ParsedResponse,
-    PlaceholderRange,
     RenderedTokens,
-    ToolSpec,
     Tokenizer,
-    _content_mask_or_empty,
-    _require_transformers,
-    attribute_text_segments,
-    extract_message_tool_names,
-    reject_assistant_in_extension,
+    ToolSpec,
+    message_reasoning,
     resolve_thinking_retention,
     should_rerender_for_thinking_retention,
     trim_to_turn_close,
+    unmark_prefill,
+    name_and_arguments,
 )
 from renderers.configs import Qwen35RendererConfig
 from renderers.parsing import parse_qwen35
-from renderers.qwen3_vl import (
-    _image_hash,
-    _is_image_part,
-    _is_video_part,
-    _load_pil_image,
-)
+from renderers.media import is_image_part, text_of
+from renderers.stream import TokenRenderer, TokenStream
 
 # ---------------------------------------------------------------------------
 # Tool system prompt constants (must match the Jinja template exactly)
@@ -89,13 +78,8 @@ _TOOLS_INSTRUCTIONS = (
 #   * Small sizes (0.8B / 2B) flip it — default ``false``, emitting the
 #     empty ``<think>\n\n</think>\n\n`` block.
 #
-# These are hard-coded (keyed by ``tokenizer.name_or_path``) rather than
-# probed from the live ``chat_template``: probing meant calling
-# ``apply_chat_template`` at construction, which pulls ``transformers`` onto
-# the hot path and breaks bring-your-own-tokenizer use. The values are the
-# ground truth pinned by ``tests/test_qwen35_size_coverage.py`` — both the
-# polarity assertions and byte-parity against each size's own
-# ``apply_chat_template``.
+# These are keyed by ``tokenizer.name_or_path``, because a tokenizer need not have a
+# chat template. ``tests/test_conversations.py`` compares them with the templates.
 _ENABLE_THINKING_DEFAULTS: dict[str, bool] = {
     "Qwen/Qwen3.5-0.8B": False,
     "Qwen/Qwen3.5-2B": False,
@@ -112,18 +96,25 @@ _ENABLE_THINKING_DEFAULTS: dict[str, bool] = {
 }
 
 
+# Only the small sizes gate their open ``<think>`` with this.
+_SMALL_SIZE_GATE = "enable_thinking is defined and enable_thinking is true"
+
+
 def _default_enable_thinking(tokenizer) -> bool:
-    """Hard-coded ``enable_thinking`` default for ``tokenizer``'s model.
+    """Whether ``tokenizer``'s own chat template thinks by default.
 
-    Falls back to ``True`` (the big-model default, and the majority of the
-    family) for unknown / fine-tuned checkpoints whose ``name_or_path`` isn't
-    in ``_ENABLE_THINKING_DEFAULTS``; pass an explicit ``enable_thinking=`` to
-    a small-size fine-tune that needs ``False``.
+    A checkpoint under any other name, such as a fine-tune in a local folder, is
+    recognized by the generation prompt of the template it carries. Without a
+    template the default is ``True``, as in most of the family.
     """
-    return _ENABLE_THINKING_DEFAULTS.get(getattr(tokenizer, "name_or_path", ""), True)
+    default = _ENABLE_THINKING_DEFAULTS.get(getattr(tokenizer, "name_or_path", ""))
+    if default is not None:
+        return default
+    template = getattr(tokenizer, "chat_template", None)
+    return not (isinstance(template, str) and _SMALL_SIZE_GATE in template)
 
 
-class Qwen35Renderer:
+class Qwen35Renderer(TokenRenderer):
     """Deterministic message → token renderer for Qwen3.5 models."""
 
     @property
@@ -132,18 +123,14 @@ class Qwen35Renderer:
         # Qwen3.6/3.8 can retain every thinking block through their template knob.
         return bool(getattr(self.config, "preserve_thinking", False))
 
-    supports_process_multimodal = True
     _config_cls: type = Qwen35RendererConfig
 
     def __init__(
         self,
         tokenizer: Tokenizer,
         config: Qwen35RendererConfig | None = None,
-        *,
-        processor: Any = None,
     ):
         self._tokenizer = tokenizer
-        self._processor = processor
         cfg = config or type(self)._config_cls()
         # ``enable_thinking=None`` defers to the model's known default (see
         # ``_ENABLE_THINKING_DEFAULTS``). Materialise here so downstream reads
@@ -180,10 +167,7 @@ class Qwen35Renderer:
         self._image_pad = self._token_id("<|image_pad|>")
         self._video_pad = self._token_id("<|video_pad|>")
 
-        # Per-instance image-processor cache; see Qwen3VLRenderer for the
-        # rationale (FIFO-bounded; same image seen across rollouts /
-        # bridge re-renders).
-        self._image_cache: dict[str, tuple[Any, int]] = {}
+    media_kinds = ("image",)
 
     @property
     def mm_token_type_id_map(self) -> dict[int, int]:
@@ -193,104 +177,69 @@ class Qwen35Renderer:
         """
         return {self._image_pad: 1, self._video_pad: 2}
 
-    def _get_processor(self):
-        if self._processor is not None:
-            return self._processor
-        name = getattr(self._tokenizer, "name_or_path", None)
-        if not name:
-            raise RuntimeError(
-                "Qwen35Renderer needs a processor to render image / video parts. "
-                "Pass `processor=AutoProcessor.from_pretrained(...)` to the "
-                "constructor, or load the tokenizer with a known name_or_path "
-                "so the processor can be auto-loaded."
-            )
-        transformers = _require_transformers("Auto-loading a Qwen3.5-family processor")
-        self._processor = transformers.AutoProcessor.from_pretrained(name)
-        return self._processor
+    def _emit_image(
+        self,
+        out: TokenStream,
+        numbers: Iterator[int],
+        part: dict[str, Any],
+        msg_idx: int,
+        before: list[tuple[str, bool]],
+    ) -> None:
+        """Emit an image after the text ``before``, which its number may extend.
 
-    def _process_image(self, part: dict[str, Any]):
-        """Resolve, process, and characterize a single image part.
-
-        Returns ``(pil, processor_out, num_image_tokens, image_hash)``.
-        Mirrors ``Qwen3VLRenderer._process_image``: hashes the loaded PIL,
-        consults ``self._image_cache``, runs the HF image processor on
-        miss, FIFO-evicts on overflow.
+        The placeholder stands for data of the caller, so it is content.
         """
-        pil = _load_pil_image(part)
-        h = _image_hash(pil)
-        cached = self._image_cache.get(h)
-        if cached is not None:
-            out, num_image_tokens = cached
-            return pil, out, num_image_tokens, h
-        proc = self._get_processor()
-        out = proc.image_processor(images=[pil], return_tensors="np")
-        grid_thw = out["image_grid_thw"][0]
-        merge_size = proc.image_processor.merge_size
-        num_image_tokens = int(grid_thw.prod()) // (merge_size * merge_size)
-        if len(self._image_cache) >= self.config.image_cache_max:
-            self._image_cache.pop(next(iter(self._image_cache)))
-        self._image_cache[h] = (out, num_image_tokens)
-        return pil, out, num_image_tokens, h
+        number = next(numbers)
+        if self.config.add_vision_id:
+            before.append((f"Picture {number}: ", False))
+        out.segments(before, msg_idx)
+        before.clear()
+        out.special(self._vision_start, msg_idx)
+        out.special(self._image_pad, msg_idx, is_content=True)
+        out.add_media("image", part)
+        out.special(self._vision_end, msg_idx)
 
-    @staticmethod
-    def _content_has_media(content: Any) -> bool:
-        """True when ``content`` is a structured list containing image / video parts."""
-        if not isinstance(content, list):
-            return False
-        return any(
-            isinstance(item, dict) and (_is_image_part(item) or _is_video_part(item))
-            for item in content
+    def _emit_user_with_media(
+        self, out: TokenStream, content: list[Any], msg_idx: int, *, emit_image
+    ) -> None:
+        out.special(self._im_start, msg_idx)
+        self._emit_media_content(
+            out, "user\n", content, "", msg_idx, emit_image=emit_image
         )
+        out.special(self._im_end, msg_idx)
+        out.text("\n", msg_idx)
 
-    def _token_id(self, token: str) -> int:
-        tid = self._tokenizer.convert_tokens_to_ids(token)
-        assert isinstance(tid, int) and tid != self._tokenizer.unk_token_id, (
-            f"Special token {token!r} not found in tokenizer vocabulary"
-        )
-        return tid
+    def _emit_media_content(
+        self,
+        out: TokenStream,
+        prefix: str,
+        content: list[Any],
+        suffix: str,
+        msg_idx: int,
+        *,
+        emit_image,
+    ) -> None:
+        """Emit list content with images, between two pieces of scaffold.
 
-    def _encode(self, text: str) -> list[int]:
-        if not text:
-            return []
-        return self._tokenizer.encode(text, add_special_tokens=False)
-
-    # ------------------------------------------------------------------
-    # Content rendering (mirrors the render_content Jinja macro)
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _iter_content_parts(content: list[Any]) -> Iterable[Any]:
-        return content
-
-    @classmethod
-    def _render_content(cls, content: Any) -> str:
-        """Render message content to a text string (before tokenization).
-
-        Handles string, list of text parts, and None. Image / video parts
-        are silently skipped — callers that need the per-message text
-        view (e.g. ``_last_query_index``, system / assistant / tool
-        rendering) just want the text. The user branch detects media
-        separately via ``_content_has_media`` and emits an
-        image-interleaved stream that doesn't go through this helper.
+        Like the template, trims the content as a whole and tokenizes all text
+        between two media blocks in one pass.
         """
-        if content is None:
-            return ""
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            parts: list[str] = []
-            for item in cls._iter_content_parts(content):
-                if isinstance(item, str):
-                    parts.append(item)
-                elif isinstance(item, dict):
-                    if _is_image_part(item) or _is_video_part(item):
-                        continue
-                    if "text" in item:
-                        parts.append(item["text"])
-                    else:
-                        raise ValueError(f"Unexpected content item: {item}")
-            return "".join(parts)
-        raise TypeError(f"Unexpected content type: {type(content)}")
+        parts: list[Any] = [""]  # text and media, starting and ending with text
+        for item in content:
+            if is_image_part(item):
+                parts += [item, ""]
+            else:
+                parts[-1] += item["text"]
+        parts[0] = parts[0].lstrip()
+        parts[-1] = parts[-1].rstrip()
+
+        pending = [(prefix, False)]
+        for part in parts:
+            if isinstance(part, str):
+                pending.append((part, True))
+            else:
+                emit_image(part, msg_idx, pending)
+        out.segments([*pending, (suffix, False)], msg_idx)
 
     # ------------------------------------------------------------------
     # last_query_index computation
@@ -300,7 +249,7 @@ class Qwen35Renderer:
     def _is_user_query_message(msg: Message) -> bool:
         if msg.get("role") != "user":
             return False
-        content = Qwen35Renderer._render_content(msg.get("content")).strip()
+        content = text_of(msg["content"]).strip()
         return not (
             content.startswith("<tool_response>")
             and content.endswith("</tool_response>")
@@ -344,10 +293,10 @@ class Qwen35Renderer:
         hook to keep inline markers in visible content.
         """
         reasoning_content = ""
-        if isinstance(msg.get("reasoning_content"), str):
-            reasoning_content = msg["reasoning_content"]
+        if isinstance(given := message_reasoning(msg), str):
+            reasoning_content = given
         elif "</think>" in content:
-            before_think_end, after_think_end = content.split("</think>", 1)
+            before_think_end, *_, after_think_end = content.split("</think>")
             if "<think>" in before_think_end:
                 reasoning_content = before_think_end.split("<think>")[-1].lstrip("\n")
             else:
@@ -357,171 +306,32 @@ class Qwen35Renderer:
 
         return reasoning_content.strip(), content
 
+    def _generation_prompt_ids(self) -> list[int]:
+        think = [self._think, *self._encode("\n")]
+        if not self.config.enable_thinking:
+            gap = self._encode("\n\n")
+            think = [self._think, *gap, self._think_end, *gap]
+        return [self._im_start, *self._encode("assistant\n"), *think]
+
     # ------------------------------------------------------------------
     # Core render method
     # ------------------------------------------------------------------
 
-    def render(
+    def _render_messages(
         self,
         messages: list[Message],
         *,
         tools: list[ToolSpec] | None = None,
         add_generation_prompt: bool = False,
-        process_multimodal: bool = True,
     ) -> RenderedTokens:
-        if not messages:
-            raise ValueError("No messages provided.")
-
-        tokens: list[int] = []
-        indices: list[int] = []
-        sampled: list[bool] = []
-        content_mask: list[bool] = []
-        mm_hashes: dict[str, list[str]] = {}
-        mm_placeholders: dict[str, list[PlaceholderRange]] = {}
-        mm_items: dict[str, list[dict[str, Any]]] = {}
+        out = TokenStream(self._tokenizer)
         # 1-indexed counters for ``add_vision_id`` (mirrors the Jinja's
         # ``image_count`` / ``video_count`` namespaces). Increment only
         # in the main message loop — the template renders the system
         # message with ``do_vision_count=False`` and would raise on
         # vision in system content anyway, so the renderer's
         # ``emit_image`` is only reached from user / tool emission paths.
-        vision_counts = {"image": 0, "video": 0}
-
-        def emit_ids(
-            ids: list[int], msg_idx: int, *, is_sampled: bool, is_content: bool
-        ) -> None:
-            tokens.extend(ids)
-            indices.extend([msg_idx] * len(ids))
-            sampled.extend([is_sampled] * len(ids))
-            content_mask.extend([is_content] * len(ids))
-
-        def emit_special(
-            token_id: int, msg_idx: int, *, is_sampled: bool, is_content: bool
-        ) -> None:
-            tokens.append(token_id)
-            indices.append(msg_idx)
-            sampled.append(is_sampled)
-            content_mask.append(is_content)
-
-        def emit_text(
-            text: str, msg_idx: int, *, is_sampled: bool, is_content: bool
-        ) -> None:
-            emit_ids(
-                self._encode(text),
-                msg_idx,
-                is_sampled=is_sampled,
-                is_content=is_content,
-            )
-
-        def emit_text_segments(
-            segments: list[tuple[str, bool]], msg_idx: int, *, is_sampled: bool
-        ) -> None:
-            """Tokenize concatenated segments as one BPE pass; per-token
-            ``is_content`` follows each token's source segment.
-
-            Lets call sites express "this wrap + this body, joined the
-            same way as the chat template, but attributed separately"
-            without splitting the encode call (which could shift BPE
-            merges at the boundary)."""
-            for tok_id, is_content in attribute_text_segments(
-                self._tokenizer, segments
-            ):
-                tokens.append(tok_id)
-                indices.append(msg_idx)
-                sampled.append(is_sampled)
-                content_mask.append(is_content)
-
-        def emit_image(part: dict[str, Any], msg_idx: int) -> None:
-            # Image placeholders only appear in user / tool messages; the
-            # model never samples them. Pin is_sampled=False here so
-            # callers don't need to thread the flag through. The
-            # ``<|image_pad|>`` placeholders represent caller-provided
-            # image data, so they ARE body content (is_content=True);
-            # the surrounding ``<|vision_start|>`` / ``<|vision_end|>``
-            # specials are template scaffold.
-            if process_multimodal:
-                _, out, n, h = self._process_image(part)
-            else:
-                out = h = None
-                n = 1
-            vision_counts["image"] += 1
-            if self.config.add_vision_id:
-                emit_text(
-                    f"Picture {vision_counts['image']}: ",
-                    msg_idx,
-                    is_sampled=False,
-                    is_content=False,
-                )
-            emit_special(
-                self._vision_start, msg_idx, is_sampled=False, is_content=False
-            )
-            offset = len(tokens)
-            for _ in range(n):
-                emit_special(
-                    self._image_pad, msg_idx, is_sampled=False, is_content=True
-                )
-            emit_special(self._vision_end, msg_idx, is_sampled=False, is_content=False)
-            if process_multimodal:
-                assert out is not None and h is not None
-                mm_hashes.setdefault("image", []).append(h)
-                mm_placeholders.setdefault("image", []).append(
-                    PlaceholderRange(offset=offset, length=n)
-                )
-                mm_items.setdefault("image", []).append(
-                    {
-                        "pixel_values": out["pixel_values"],
-                        "image_grid_thw": out["image_grid_thw"],
-                    }
-                )
-
-        def emit_user_with_media(content_list: list[Any], msg_idx: int) -> None:
-            """Emit a user message whose content list contains image parts.
-
-            Buffers text segments and flushes them as single ``encode()``
-            calls on special-token boundaries (``<|vision_start|>``,
-            ``<|im_end|>``), matching how Jinja's ``render_content`` macro
-            concatenates strings before tokenization. This preserves BPE
-            byte-parity against ``apply_chat_template``.
-
-            Within each flush the ``"user\\n"`` wrap is scaffold and the
-            text parts are body. ``emit_text_segments`` carries that
-            attribution through the BPE pass.
-            """
-            # Every token in a user message is conversation history that
-            # the model never samples at inference.
-            emit_special(self._im_start, msg_idx, is_sampled=False, is_content=False)
-            # First flush includes the ``"user\n"`` wrap as a scaffold
-            # segment; subsequent flushes are pure body (after a media
-            # break).
-            buf_segments: list[tuple[str, bool]] = [("user\n", False)]
-
-            def flush_buf() -> None:
-                if buf_segments:
-                    emit_text_segments(buf_segments, msg_idx, is_sampled=False)
-                    buf_segments.clear()
-
-            for item in self._iter_content_parts(content_list):
-                if isinstance(item, str):
-                    if item:
-                        buf_segments.append((item, True))
-                elif isinstance(item, dict):
-                    if _is_image_part(item):
-                        flush_buf()
-                        emit_image(item, msg_idx)
-                    elif _is_video_part(item):
-                        raise NotImplementedError(
-                            "Video parts are not yet supported by Qwen35Renderer."
-                        )
-                    elif "text" in item:
-                        if item["text"]:
-                            buf_segments.append((item["text"], True))
-                    else:
-                        raise ValueError(f"Unexpected content item: {item}")
-                else:
-                    raise ValueError(f"Unexpected content item: {item}")
-            flush_buf()
-            emit_special(self._im_end, msg_idx, is_sampled=False, is_content=False)
-            emit_text("\n", msg_idx, is_sampled=False, is_content=False)
+        emit_image = partial(self._emit_image, out, count(1))
 
         # ── 1. System message + optional tools ──────────────────────
         first_is_system = messages[0].get("role") == "system"
@@ -531,7 +341,7 @@ class Qwen35Renderer:
             # System message index for attribution
             sys_idx = 0 if first_is_system else -1
 
-            emit_special(self._im_start, sys_idx, is_sampled=False, is_content=False)
+            out.special(self._im_start, sys_idx)
             # Body = system content (if any). Everything else in this
             # block — role tag, tools header / footer / instructions, the
             # JSON tool specs — is scaffold. The tools dict is
@@ -546,42 +356,38 @@ class Qwen35Renderer:
             segments.append((_TOOLS_FOOTER, False))
             segments.append((_TOOLS_INSTRUCTIONS, False))
             if first_is_system:
-                sys_content = self._render_content(messages[0].get("content")).strip()
+                sys_content = text_of(messages[0]["content"]).strip()
                 if sys_content:
                     segments.append(("\n\n", False))
                     segments.append((sys_content, True))
-            emit_text_segments(segments, sys_idx, is_sampled=False)
-            emit_special(self._im_end, sys_idx, is_sampled=False, is_content=False)
-            emit_text("\n", sys_idx, is_sampled=False, is_content=False)
+            out.segments(segments, sys_idx)
+            out.special(self._im_end, sys_idx)
+            out.text("\n", sys_idx)
         elif first_is_system:
-            sys_content = self._render_content(messages[0].get("content")).strip()
+            sys_content = text_of(messages[0]["content"]).strip()
             if (
                 sys_content
                 or reasoning_instructions
                 or not self._omit_empty_system_message()
             ):
-                emit_special(self._im_start, 0, is_sampled=False, is_content=False)
+                out.special(self._im_start, 0)
                 sys_segments: list[tuple[str, bool]] = [("system\n", False)]
                 if reasoning_instructions:
                     separator = "\n\n" if sys_content else ""
                     sys_segments.append((reasoning_instructions + separator, False))
                 if sys_content:
                     sys_segments.append((sys_content, True))
-                emit_text_segments(sys_segments, 0, is_sampled=False)
-                emit_special(self._im_end, 0, is_sampled=False, is_content=False)
-                emit_text("\n", 0, is_sampled=False, is_content=False)
+                out.segments(sys_segments, 0)
+                out.special(self._im_end, 0)
+                out.text("\n", 0)
         elif reasoning_instructions:
             # Qwen3.8 injects reasoning guidance even when the caller did
             # not provide a system message. It is renderer scaffold, so use
             # the synthetic ``-1`` attribution bucket.
-            emit_special(self._im_start, -1, is_sampled=False, is_content=False)
-            emit_text_segments(
-                [("system\n", False), (reasoning_instructions, False)],
-                -1,
-                is_sampled=False,
-            )
-            emit_special(self._im_end, -1, is_sampled=False, is_content=False)
-            emit_text("\n", -1, is_sampled=False, is_content=False)
+            out.special(self._im_start)
+            out.segments([("system\n", False), (reasoning_instructions, False)])
+            out.special(self._im_end)
+            out.text("\n")
 
         # ── 2. Compute last_query_index ─────────────────────────────
         last_qi = self._last_query_index(messages)
@@ -589,7 +395,7 @@ class Qwen35Renderer:
         # ── 3. Iterate messages ─────────────────────────────────────
         for i, msg in enumerate(messages):
             role = msg["role"]
-            content = self._render_content(msg.get("content")).strip()
+            content = text_of(msg["content"]).strip()
 
             if role == "system":
                 if i != 0:
@@ -597,38 +403,44 @@ class Qwen35Renderer:
                 continue  # Already handled above
 
             elif role == "user":
-                raw_content = msg.get("content")
-                if self._content_has_media(raw_content):
-                    emit_user_with_media(raw_content, i)
+                raw_content = msg["content"]
+                if isinstance(raw_content, list):
+                    self._emit_user_with_media(
+                        out, raw_content, i, emit_image=emit_image
+                    )
                 else:
-                    emit_special(self._im_start, i, is_sampled=False, is_content=False)
+                    out.special(self._im_start, i)
                     user_segments: list[tuple[str, bool]] = [("user\n", False)]
                     if content:
                         user_segments.append((content, True))
-                    emit_text_segments(user_segments, i, is_sampled=False)
-                    emit_special(self._im_end, i, is_sampled=False, is_content=False)
-                    emit_text("\n", i, is_sampled=False, is_content=False)
+                    out.segments(user_segments, i)
+                    out.special(self._im_end, i)
+                    out.text("\n", i)
 
             elif role == "assistant":
+                start = len(out.token_ids)
                 self._render_assistant(
+                    out,
                     msg,
                     i,
                     content,
                     last_qi,
-                    emit_special=emit_special,
-                    emit_text=emit_text,
-                    emit_ids=emit_ids,
-                    emit_text_segments=emit_text_segments,
+                )
+                unmark_prefill(
+                    self._tokenizer,
+                    self._generation_prompt_ids(),
+                    out.token_ids,
+                    start,
+                    out.sampled_mask,
+                    out.is_content,
                 )
 
             elif role == "tool":
                 self._render_tool(
+                    out,
                     messages,
                     i,
-                    emit_special=emit_special,
-                    emit_text=emit_text,
                     emit_image=emit_image,
-                    emit_text_segments=emit_text_segments,
                 )
 
             else:
@@ -636,47 +448,9 @@ class Qwen35Renderer:
 
         # ── 4. Generation prompt ────────────────────────────────────
         if add_generation_prompt:
-            emit_special(self._im_start, -1, is_sampled=False, is_content=False)
-            emit_text("assistant\n", -1, is_sampled=False, is_content=False)
-            if self.config.enable_thinking:
-                emit_special(self._think, -1, is_sampled=False, is_content=False)
-                emit_text("\n", -1, is_sampled=False, is_content=False)
-            else:
-                emit_special(self._think, -1, is_sampled=False, is_content=False)
-                emit_text("\n\n", -1, is_sampled=False, is_content=False)
-                emit_special(self._think_end, -1, is_sampled=False, is_content=False)
-                emit_text("\n\n", -1, is_sampled=False, is_content=False)
+            out.ids(self._generation_prompt_ids())
 
-        mm_data: MultiModalData | None = None
-        if mm_hashes or mm_placeholders or mm_items:
-            mm_data = MultiModalData(
-                mm_hashes=mm_hashes,
-                mm_placeholders=mm_placeholders,
-                mm_items=mm_items,
-            )
-
-        return RenderedTokens(
-            token_ids=tokens,
-            message_indices=indices,
-            sampled_mask=sampled,
-            is_content=_content_mask_or_empty(self._tokenizer, content_mask),
-            message_roles=[m.get("role") or "" for m in messages],
-            message_tool_names=extract_message_tool_names(messages),
-            multi_modal_data=mm_data,
-        )
-
-    def render_ids(
-        self,
-        messages: list[Message],
-        *,
-        tools: list[ToolSpec] | None = None,
-        add_generation_prompt: bool = False,
-    ) -> list[int]:
-        return self.render(
-            messages,
-            tools=tools,
-            add_generation_prompt=add_generation_prompt,
-        ).token_ids
+        return out.rendered(messages)
 
     def parse_response(
         self,
@@ -704,23 +478,14 @@ class Qwen35Renderer:
     def get_stop_token_ids(self) -> list[int]:
         return [self._im_end, self._endoftext]
 
-    def bridge_to_next_turn(
+    def _bridge(
         self,
         previous_prompt_ids: list[int],
         previous_completion_ids: list[int],
         new_messages: list[Message],
         *,
         tools: list[ToolSpec] | None = None,
-        previous_multi_modal_data: MultiModalData | None = None,
-        process_multimodal: bool = True,
     ) -> "RenderedTokens | None":
-        if (
-            not previous_prompt_ids
-            or not new_messages
-            or reject_assistant_in_extension(new_messages)
-        ):
-            return None
-
         boundary = scan_reasoning(
             self._tokenizer,
             previous_completion_ids,
@@ -750,257 +515,51 @@ class Qwen35Renderer:
         if previous_ids is None:
             return None
 
-        # ``add_vision_id`` numbers placeholders across the whole
-        # conversation. The bridge can only seed that counter from
-        # ``previous_multi_modal_data`` (raw prior token ids don't carry
-        # the image/video count back), so if the caller asks for
-        # ``add_vision_id=True`` while omitting prior mm-data on a
-        # conversation that already contains images, the bridged
-        # output would silently emit ``Picture 1:`` again. Refuse the
-        # bridge in that case — the caller falls back to a full
-        # re-render, which has the full message list and counts from
-        # scratch correctly.
-        if (
-            self.config.add_vision_id
-            and process_multimodal
-            and previous_multi_modal_data is None
-            and self._vision_start in previous_ids
-        ):
-            return None
-
-        # Seed combined-token list with prior turn so placeholder offsets
-        # are absolute in the bridged sequence (matching ``render()``).
-        # Parallel ``indices``/``sampled`` are seeded with ``-1``/``False``
-        # for the prior portion — the bridge has no attribution info for
-        # ``previous_ids``. Bridge-added tokens get proper ``msg_idx``
-        # (relative to ``new_messages``) and uniformly ``False``
-        # ``sampled``: nothing the bridge emits was model-sampled.
-        # ``is_content`` follows the same rules as in :meth:`render` so
-        # consumers can walk the trajectory and read each step's own
-        # body mask; the prior portion is uniformly False since we have
-        # no attribution info for it.
-        tokens: list[int] = list(previous_ids)
-        indices: list[int] = [-1] * len(previous_ids)
-        sampled: list[bool] = [False] * len(previous_ids)
-        content_mask: list[bool] = [False] * len(previous_ids)
-        new_hashes: dict[str, list[str]] = {}
-        new_placeholders: dict[str, list[PlaceholderRange]] = {}
-        new_items: dict[str, list[dict[str, Any]]] = {}
-        # Seed the ``add_vision_id`` counters from prior-turn images / videos
-        # so the bridged turn's first placeholder gets ``Picture {prev+1}``.
-        # Bridges can't recover the count from raw token ids, so callers
-        # must thread ``previous_multi_modal_data`` through to keep
-        # ``add_vision_id`` parity across turns.
-        prev_image_count = 0
-        prev_video_count = 0
-        if process_multimodal and previous_multi_modal_data is not None:
-            prev_image_count = len(previous_multi_modal_data.mm_items.get("image", []))
-            prev_video_count = len(previous_multi_modal_data.mm_items.get("video", []))
-        elif not process_multimodal:
-            prev_image_count = previous_ids.count(self._image_pad)
-        vision_counts = {"image": prev_image_count, "video": prev_video_count}
-
-        def emit_special(
-            token_id: int,
-            msg_idx: int = -1,
-            *,
-            is_sampled: bool = False,
-            is_content: bool = False,
-        ) -> None:
-            tokens.append(token_id)
-            indices.append(msg_idx)
-            sampled.append(is_sampled)
-            content_mask.append(is_content)
-
-        def emit_text(
-            text: str,
-            msg_idx: int = -1,
-            *,
-            is_sampled: bool = False,
-            is_content: bool = False,
-        ) -> None:
-            ids = self._encode(text)
-            tokens.extend(ids)
-            indices.extend([msg_idx] * len(ids))
-            sampled.extend([is_sampled] * len(ids))
-            content_mask.extend([is_content] * len(ids))
-
-        def emit_text_segments(
-            segments: list[tuple[str, bool]],
-            msg_idx: int = -1,
-            *,
-            is_sampled: bool = False,
-        ) -> None:
-            for tok_id, is_content in attribute_text_segments(
-                self._tokenizer, segments
-            ):
-                tokens.append(tok_id)
-                indices.append(msg_idx)
-                sampled.append(is_sampled)
-                content_mask.append(is_content)
-
-        def emit_image(part: dict[str, Any], msg_idx: int = -1) -> None:
-            if process_multimodal:
-                _, out, n, h = self._process_image(part)
-            else:
-                out = h = None
-                n = 1
-            vision_counts["image"] += 1
-            if self.config.add_vision_id:
-                emit_text(f"Picture {vision_counts['image']}: ", msg_idx)
-            emit_special(self._vision_start, msg_idx)
-            offset = len(tokens)
-            for _ in range(n):
-                emit_special(self._image_pad, msg_idx, is_content=True)
-            emit_special(self._vision_end, msg_idx)
-            if process_multimodal:
-                assert out is not None and h is not None
-                new_hashes.setdefault("image", []).append(h)
-                new_placeholders.setdefault("image", []).append(
-                    PlaceholderRange(offset=offset, length=n)
-                )
-                new_items.setdefault("image", []).append(
-                    {
-                        "pixel_values": out["pixel_values"],
-                        "image_grid_thw": out["image_grid_thw"],
-                    }
-                )
-
-        def emit_user_with_media(content_list: list[Any], msg_idx: int) -> None:
-            emit_special(self._im_start, msg_idx)
-            buf_segments: list[tuple[str, bool]] = [("user\n", False)]
-
-            def flush_buf() -> None:
-                if buf_segments:
-                    emit_text_segments(buf_segments, msg_idx)
-                    buf_segments.clear()
-
-            for item in self._iter_content_parts(content_list):
-                if isinstance(item, str):
-                    if item:
-                        buf_segments.append((item, True))
-                elif isinstance(item, dict):
-                    if _is_image_part(item):
-                        flush_buf()
-                        emit_image(item, msg_idx)
-                    elif _is_video_part(item):
-                        raise NotImplementedError(
-                            "Video parts are not yet supported by Qwen35Renderer."
-                        )
-                    elif "text" in item:
-                        if item["text"]:
-                            buf_segments.append((item["text"], True))
-                    else:
-                        raise ValueError(f"Unexpected content item: {item}")
-                else:
-                    raise ValueError(f"Unexpected content item: {item}")
-            flush_buf()
-            emit_special(self._im_end, msg_idx)
-            emit_text("\n", msg_idx)
+        out = TokenStream(self._tokenizer, previous_ids)
+        # ``add_vision_id`` counts the images of the whole conversation.
+        numbers = count(previous_ids.count(self._image_pad) + 1)
+        emit_image = partial(self._emit_image, out, numbers)
 
         # Trailing ``\n`` after ``<|im_end|>`` — ``render()`` emits it as
         # part of the prior turn, but vLLM stops on ``<|im_end|>`` so the
         # ``\n`` never makes it into prev_completion.
-        emit_text("\n", -1)
+        out.text("\n")
 
         for i, msg in enumerate(new_messages):
             role = msg.get("role")
-            raw_content = msg.get("content")
-            content = self._render_content(raw_content).strip()
+            raw_content = msg["content"]
+            content = text_of(raw_content).strip()
             if role == "user":
-                if self._content_has_media(raw_content):
-                    emit_user_with_media(raw_content, i)
+                if isinstance(raw_content, list):
+                    self._emit_user_with_media(
+                        out, raw_content, i, emit_image=emit_image
+                    )
                 else:
-                    emit_special(self._im_start, i)
+                    out.special(self._im_start, i)
                     user_segments: list[tuple[str, bool]] = [("user\n", False)]
                     if content:
                         user_segments.append((content, True))
-                    emit_text_segments(user_segments, i)
-                    emit_special(self._im_end, i)
-                    emit_text("\n", i)
-            elif role == "system":
-                emit_special(self._im_start, i)
-                sys_segments: list[tuple[str, bool]] = [("system\n", False)]
-                if content:
-                    sys_segments.append((content, True))
-                emit_text_segments(sys_segments, i)
-                emit_special(self._im_end, i)
-                emit_text("\n", i)
+                    out.segments(user_segments, i)
+                    out.special(self._im_end, i)
+                    out.text("\n", i)
             elif role == "tool":
                 self._render_tool(
+                    out,
                     new_messages,
                     i,
-                    emit_special=emit_special,
-                    emit_text=emit_text,
                     emit_image=emit_image,
-                    emit_text_segments=emit_text_segments,
                 )
             else:
                 return None
 
         # Generation prompt — matches the gen-prompt branch of ``render()``.
-        emit_special(self._im_start, -1)
-        emit_text("assistant\n", -1)
-        if self.config.enable_thinking:
-            emit_special(self._think, -1)
-            emit_text("\n", -1)
-        else:
-            emit_special(self._think, -1)
-            emit_text("\n\n", -1)
-            emit_special(self._think_end, -1)
-            emit_text("\n\n", -1)
+        prompt_ids = self._generation_prompt_ids()
+        out.token_ids.extend(prompt_ids)
+        out.message_indices.extend([-1] * len(prompt_ids))
+        out.sampled_mask.extend([False] * len(prompt_ids))
+        out.is_content.extend([False] * len(prompt_ids))
 
-        # Merge prev mm_data (images from earlier turns) with the new turn's.
-        # Copy the per-modality lists (not just the outer dict) so appending
-        # below never mutates the caller's previous_multi_modal_data.
-        merged_hashes: dict[str, list[str]] = (
-            {k: list(v) for k, v in previous_multi_modal_data.mm_hashes.items()}
-            if process_multimodal and previous_multi_modal_data
-            else {}
-        )
-        merged_placeholders: dict[str, list[PlaceholderRange]] = (
-            {k: list(v) for k, v in previous_multi_modal_data.mm_placeholders.items()}
-            if process_multimodal and previous_multi_modal_data
-            else {}
-        )
-        merged_items: dict[str, list[dict[str, Any]]] = (
-            {k: list(v) for k, v in previous_multi_modal_data.mm_items.items()}
-            if process_multimodal and previous_multi_modal_data
-            else {}
-        )
-        for modality, vals in new_hashes.items():
-            merged_hashes.setdefault(modality, []).extend(vals)
-        for modality, vals in new_placeholders.items():
-            merged_placeholders.setdefault(modality, []).extend(vals)
-        for modality, vals in new_items.items():
-            merged_items.setdefault(modality, []).extend(vals)
-
-        bridge_roles = [m.get("role") or "" for m in new_messages]
-        bridge_tool_names = extract_message_tool_names(new_messages)
-        if not (merged_hashes or merged_placeholders or merged_items):
-            return RenderedTokens(
-                token_ids=tokens,
-                message_indices=indices,
-                sampled_mask=sampled,
-                is_content=_content_mask_or_empty(self._tokenizer, content_mask),
-                message_roles=bridge_roles,
-                message_tool_names=bridge_tool_names,
-            )
-
-        mm_data = MultiModalData(
-            mm_hashes=merged_hashes,
-            mm_placeholders=merged_placeholders,
-            mm_items=merged_items,
-        )
-        return RenderedTokens(
-            token_ids=tokens,
-            message_indices=indices,
-            sampled_mask=sampled,
-            is_content=_content_mask_or_empty(self._tokenizer, content_mask),
-            message_roles=bridge_roles,
-            message_tool_names=bridge_tool_names,
-            multi_modal_data=mm_data,
-        )
+        return out.rendered(new_messages)
 
     # ------------------------------------------------------------------
     # Assistant message rendering
@@ -1031,15 +590,11 @@ class Qwen35Renderer:
 
     def _render_assistant(
         self,
+        out: TokenStream,
         msg: Message,
         msg_idx: int,
         content: str,
         last_query_index: int,
-        *,
-        emit_special,
-        emit_text,
-        emit_ids,
-        emit_text_segments,
     ) -> None:
         reasoning_content, content = self._extract_assistant_parts(msg, content)
 
@@ -1050,8 +605,8 @@ class Qwen35Renderer:
         # what the model would actually have produced. ``is_content`` is
         # also False here — the role tag isn't part of any message's
         # body, on any role.
-        emit_special(self._im_start, msg_idx, is_sampled=False, is_content=False)
-        emit_text("assistant\n", msg_idx, is_sampled=False, is_content=False)
+        out.special(self._im_start, msg_idx)
+        out.text("assistant\n", msg_idx)
 
         # Build the model-sampled portion (think block + content + tool
         # calls). Text segments stay contiguous within each is_sampled
@@ -1075,36 +630,34 @@ class Qwen35Renderer:
         )
         if emit_thinking:
             # Include thinking block
-            emit_special(self._think, msg_idx, is_sampled=True, is_content=True)
-            emit_text(
+            out.special(self._think, msg_idx, is_sampled=True, is_content=True)
+            out.text(
                 "\n" + reasoning_content + "\n",
                 msg_idx,
                 is_sampled=True,
                 is_content=True,
             )
-            emit_special(self._think_end, msg_idx, is_sampled=True, is_content=True)
-            emit_text("\n\n" + content, msg_idx, is_sampled=True, is_content=True)
+            out.special(self._think_end, msg_idx, is_sampled=True, is_content=True)
+            out.text("\n\n" + content, msg_idx, is_sampled=True, is_content=True)
         else:
-            emit_text(content, msg_idx, is_sampled=True, is_content=True)
+            out.text(content, msg_idx, is_sampled=True, is_content=True)
 
         # Tool calls
         tool_calls = msg.get("tool_calls") or []
         if tool_calls:
             for tc_idx, tc in enumerate(tool_calls):
-                func = tc.get("function") or tc
-                name = func.get("name", "")
-                arguments = func.get("arguments", {})
+                name, arguments = name_and_arguments(tc)
 
                 # Separator before <tool_call>
                 if tc_idx == 0:
                     if content.strip():
-                        emit_text("\n\n", msg_idx, is_sampled=True, is_content=True)
+                        out.text("\n\n", msg_idx, is_sampled=True, is_content=True)
                     # else: no separator
                 else:
-                    emit_text("\n", msg_idx, is_sampled=True, is_content=True)
+                    out.text("\n", msg_idx, is_sampled=True, is_content=True)
 
-                emit_special(self._tool_call, msg_idx, is_sampled=True, is_content=True)
-                emit_text(
+                out.special(self._tool_call, msg_idx, is_sampled=True, is_content=True)
+                out.text(
                     "\n<function=" + name + ">\n",
                     msg_idx,
                     is_sampled=True,
@@ -1112,29 +665,21 @@ class Qwen35Renderer:
                 )
 
                 # Render arguments
-                # OpenAI canonical form: arguments is a JSON string. Parse it so the
-                # per-argument rendering below still works.
-                if isinstance(arguments, str):
-                    try:
-                        arguments = json.loads(arguments)
-                    except json.JSONDecodeError:
-                        arguments = {}
-                if isinstance(arguments, dict):
-                    for arg_name, arg_value in arguments.items():
-                        value_str = self._render_arg_value(arg_value)
-                        emit_text(
-                            "<parameter="
-                            + arg_name
-                            + ">\n"
-                            + value_str
-                            + "\n</parameter>\n",
-                            msg_idx,
-                            is_sampled=True,
-                            is_content=True,
-                        )
+                for arg_name, arg_value in arguments.items():
+                    value_str = self._render_arg_value(arg_value)
+                    out.text(
+                        "<parameter="
+                        + arg_name
+                        + ">\n"
+                        + value_str
+                        + "\n</parameter>\n",
+                        msg_idx,
+                        is_sampled=True,
+                        is_content=True,
+                    )
 
-                emit_text("</function>\n", msg_idx, is_sampled=True, is_content=True)
-                emit_special(
+                out.text("</function>\n", msg_idx, is_sampled=True, is_content=True)
+                out.special(
                     self._tool_call_end, msg_idx, is_sampled=True, is_content=True
                 )
 
@@ -1142,8 +687,8 @@ class Qwen35Renderer:
         # end its turn, so it is part of the sampled stream (and the
         # assistant's body). The trailing ``\n`` is template-appended
         # between turns and never sampled — scaffold for is_content too.
-        emit_special(self._im_end, msg_idx, is_sampled=True, is_content=True)
-        emit_text("\n", msg_idx, is_sampled=False, is_content=False)
+        out.special(self._im_end, msg_idx, is_sampled=True, is_content=True)
+        out.text("\n", msg_idx)
 
     # ------------------------------------------------------------------
     # Tool message rendering
@@ -1151,13 +696,11 @@ class Qwen35Renderer:
 
     def _render_tool(
         self,
+        out: TokenStream,
         messages: list[Message],
         msg_idx: int,
         *,
-        emit_special,
-        emit_text,
         emit_image,
-        emit_text_segments,
     ) -> None:
         # Consecutive tool messages share a single <|im_start|>user ... <|im_end|>
         # envelope. Whether to open and close the envelope depends only on the
@@ -1174,71 +717,33 @@ class Qwen35Renderer:
         next_is_tool = (
             msg_idx + 1 < len(messages) and messages[msg_idx + 1]["role"] == "tool"
         )
-        raw_content = messages[msg_idx].get("content")
+        raw_content = messages[msg_idx]["content"]
 
         if not prev_is_tool:
-            emit_special(self._im_start, msg_idx, is_sampled=False, is_content=False)
-            emit_text("user", msg_idx, is_sampled=False, is_content=False)
+            out.special(self._im_start, msg_idx)
+            out.text("user", msg_idx)
 
-        emit_text("\n", msg_idx, is_sampled=False, is_content=False)
-        emit_special(self._tool_response, msg_idx, is_sampled=False, is_content=False)
+        out.text("\n", msg_idx)
+        out.special(self._tool_response, msg_idx)
 
-        if self._content_has_media(raw_content):
-            # Mirror the chat template's ``render_content`` macro for list
-            # content: text segments BPE-encode together up to a media
-            # boundary, then each image emits ``<|vision_start|>`` + N×
-            # ``<|image_pad|>`` + ``<|vision_end|>`` inline.
-            # ``_content_has_media`` returns False unless content is a list,
-            # but the type checker can't follow that through the call.
-            assert isinstance(raw_content, list)
-            # First flush: leading ``"\n"`` is scaffold (separates the
-            # ``<|tool_response>`` special from the body); subsequent
-            # text items in this run are body. After a media break, the
-            # buffer resets to pure body until the next media break or
-            # end-of-content.
-            buf_segments: list[tuple[str, bool]] = [("\n", False)]
-
-            def flush_buf() -> None:
-                if buf_segments:
-                    emit_text_segments(buf_segments, msg_idx, is_sampled=False)
-                    buf_segments.clear()
-
-            for item in self._iter_content_parts(raw_content):
-                if isinstance(item, str):
-                    if item:
-                        buf_segments.append((item, True))
-                elif isinstance(item, dict):
-                    if _is_image_part(item):
-                        flush_buf()
-                        emit_image(item, msg_idx)
-                    elif _is_video_part(item):
-                        raise NotImplementedError(
-                            "Video parts are not yet supported by Qwen35Renderer."
-                        )
-                    elif "text" in item:
-                        if item["text"]:
-                            buf_segments.append((item["text"], True))
-                    else:
-                        raise ValueError(f"Unexpected content item: {item}")
-                else:
-                    raise ValueError(f"Unexpected content item: {item}")
-            flush_buf()
-            emit_text("\n", msg_idx, is_sampled=False, is_content=False)
+        if isinstance(raw_content, list):
+            self._emit_media_content(
+                out,
+                "\n",
+                raw_content,
+                "\n",
+                msg_idx,
+                emit_image=emit_image,
+            )
         else:
-            content = self._render_content(raw_content).strip()
+            content = text_of(raw_content).strip()
             # ``\n`` + content + ``\n`` — body is the middle segment only.
             # Single BPE pass over the joined text preserves boundary
             # merges.
-            emit_text_segments(
-                [("\n", False), (content, True), ("\n", False)],
-                msg_idx,
-                is_sampled=False,
-            )
+            out.segments([("\n", False), (content, True), ("\n", False)], msg_idx)
 
-        emit_special(
-            self._tool_response_end, msg_idx, is_sampled=False, is_content=False
-        )
+        out.special(self._tool_response_end, msg_idx)
 
         if not next_is_tool:
-            emit_special(self._im_end, msg_idx, is_sampled=False, is_content=False)
-            emit_text("\n", msg_idx, is_sampled=False, is_content=False)
+            out.special(self._im_end, msg_idx)
+            out.text("\n", msg_idx)

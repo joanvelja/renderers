@@ -31,29 +31,32 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import datetime
+from itertools import zip_longest
 from typing import Any
 
 from renderers.base import (
+    MediaPlaceholder,
+    MediaTokens,
     Message,
-    MultiModalData,
     ParsedResponse,
     ParsedToolCall,
     RenderedTokens,
     Tokenizer,
     ToolCallParseStatus,
     ToolSpec,
-    _get_offset_tokenizer,
-    _infer_offsets_from_decode,
+    encode_with_offsets,
     extract_message_tool_names,
-    reject_assistant_in_extension,
+    load_json,
+    message_reasoning,
     resolve_thinking_retention,
     should_rerender_for_thinking_retention,
+    name_and_arguments,
 )
 from renderers.configs import MuseGlimmerRendererConfig
-
-_IMAGE_TYPES = ("image", "image_url")
-_UNSUPPORTED_MEDIA_TYPES = ("video", "video_url", "audio", "audio_url", "input_audio")
+from renderers.media import is_image_part, text_of
+from renderers.stream import TokenRenderer
 
 _DEFAULT_SYSTEM = "You are a helpful AI assistant."
 
@@ -128,26 +131,6 @@ def _namespace(name: str) -> str:
     return name.split(".")[0]
 
 
-def _arguments(tool_call: Mapping[str, Any]) -> Mapping[str, Any]:
-    fn = tool_call.get("function") or {}
-    args = fn.get("arguments")
-    if isinstance(args, str):
-        # The template requires a mapping; accept OpenAI-style JSON strings.
-        try:
-            args = json.loads(args) if args.strip() else {}
-        except json.JSONDecodeError as exc:
-            raise ValueError(
-                "Muse Glimmer tool_call.function.arguments must be a JSON object"
-            ) from exc
-    if args is None:
-        args = {}
-    if not isinstance(args, Mapping):
-        raise ValueError(
-            "Muse Glimmer tool_call.function.arguments must be a dict (mapping)"
-        )
-    return args
-
-
 def _atem_value(value: Any) -> str:
     """One ``<atem:parameter>`` body, as the template prints it."""
     if isinstance(value, bool):
@@ -160,9 +143,9 @@ def _atem_value(value: Any) -> str:
 
 
 def _atem(tool_call: Mapping[str, Any]) -> str:
-    name = (tool_call.get("function") or {}).get("name", "")
+    name, arguments = name_and_arguments(tool_call)
     out = f'<atem:function_calls>\n<atem:invoke name="{name}">\n'
-    for key, value in _arguments(tool_call).items():
+    for key, value in arguments.items():
         out += f'<atem:parameter name="{key}">{_atem_value(value)}</atem:parameter>\n'
     return out + "</atem:invoke>\n</atem:function_calls>"
 
@@ -178,11 +161,12 @@ class _TokenStream:
 
     def __init__(self, tokenizer: Tokenizer):
         self._tokenizer = tokenizer
-        self._offsets = _get_offset_tokenizer(tokenizer)
+        self._content_known = True
         self.tokens: list[int] = []
         self.indices: list[int] = []
         self.sampled: list[bool] = []
         self.content: list[bool] = []
+        self.media: list[MediaPlaceholder] = []
         self._pending: list[tuple[str, int, bool, bool]] = []
 
     def special(
@@ -203,14 +187,8 @@ class _TokenStream:
         if not segments:
             return
         full = "".join(s[0] for s in segments)
-        if self._offsets is not None:
-            enc = self._offsets(
-                full, add_special_tokens=False, return_offsets_mapping=True
-            )
-            ids, offsets = list(enc["input_ids"]), list(enc["offset_mapping"])
-        else:
-            ids = self._tokenizer.encode(full, add_special_tokens=False)
-            offsets = _infer_offsets_from_decode(self._tokenizer, ids, full)
+        ids, offsets = encode_with_offsets(self._tokenizer, full)
+        self._content_known &= offsets is not None
         bounds, pos = [], 0
         for seg in segments:
             bounds.append((pos, pos + len(seg[0])))
@@ -233,7 +211,7 @@ class _TokenStream:
 
     def rendered(self, messages: list[Message], *, prefix: int = 0) -> RenderedTokens:
         self.flush()
-        content = self.content if self._offsets is not None else []
+        content = self.content if self._content_known else []
         if content and prefix:
             content = [False] * prefix + content
         return RenderedTokens(
@@ -243,14 +221,17 @@ class _TokenStream:
             is_content=content,
             message_roles=[m.get("role") or "" for m in messages],
             message_tool_names=extract_message_tool_names(messages),
+            media=self.media,
         )
 
 
-class MuseGlimmerRenderer:
+class MuseGlimmerRenderer(TokenRenderer):
     """Deterministic message → token renderer for Muse Glimmer (ATEM)."""
 
+    supports_previous_tool_call_ids = True
+    names_tool_results = True
+
     _config_cls = MuseGlimmerRendererConfig
-    supports_process_multimodal = True
 
     @property
     def is_prefix_stable(self) -> bool:
@@ -282,78 +263,38 @@ class MuseGlimmerRenderer:
         self._eot = self._token_id("<|eot|>")
         self._eom = self._token_id("<|eom|>")
         self._patch = self._token_id("<|patch|>")
+        self._image_start = self._token_id("<|image_start|>")
+        self._image_end = self._token_id("<|image_end|>")
 
-    def _token_id(self, token: str) -> int:
-        tid = self._tokenizer.convert_tokens_to_ids(token)
-        assert isinstance(tid, int) and tid != self._tokenizer.unk_token_id, (
-            f"Special token {token!r} not found in tokenizer vocabulary"
-        )
-        return tid
+    media_kinds = ("image",)
+    media_roles = ("system", "user", "tool")
 
     @property
     def mm_token_type_id_map(self) -> dict[int, int]:
         return {self._patch: 1}
 
-    # ── media ───────────────────────────────────────────────────────────
+    @property
+    def media_tokens(self) -> dict[str, MediaTokens]:
+        around = (self._image_start,), (self._image_end,)
+        return {"image": MediaTokens(self._patch, *around)}
 
-    @staticmethod
-    def _validate_media(messages: list[Message], *, process_multimodal: bool) -> None:
-        for message in messages:
-            content = message.get("content")
-            if not isinstance(content, list):
-                continue
-            role = message.get("role")
-            for item in content:
-                if not isinstance(item, dict):
-                    continue
-                kind = item.get("type")
-                if kind in _UNSUPPORTED_MEDIA_TYPES:
-                    raise NotImplementedError(
-                        f"MuseGlimmerRenderer does not support {kind!r} content"
-                    )
-                if kind in _IMAGE_TYPES:
-                    if role not in ("system", "user", "tool"):
-                        raise NotImplementedError(
-                            f"MuseGlimmerRenderer does not support images in {role!r} messages"
-                        )
-                    if process_multimodal:
-                        raise NotImplementedError(
-                            "MuseGlimmerRenderer renders images only with "
-                            "process_multimodal=False (one placeholder per image)"
-                        )
+    # ── media ───────────────────────────────────────────────────────────
 
     def _emit_body(
         self, stream: _TokenStream, content: Any, msg_idx: int, *, sampled: bool
     ) -> None:
         """``render_content``: text, and one ``<|patch|>`` per image."""
-        if content is None:
-            return
-        if isinstance(content, str):
-            stream.text(content, msg_idx, sampled=sampled, content=True)
-            return
-        for item in content:
-            if isinstance(item, str):
-                stream.text(item, msg_idx, sampled=sampled, content=True)
-            elif isinstance(item, dict) and item.get("type") == "text":
-                stream.text(
-                    item.get("text", ""), msg_idx, sampled=sampled, content=True
-                )
-            elif isinstance(item, dict) and item.get("type") in _IMAGE_TYPES:
+        if not isinstance(content, list):
+            content = [{"type": "text", "text": text_of(content)}]
+        for part in content:
+            if is_image_part(part):
                 # The placeholder stands for caller-provided image data.
                 stream.special(self._patch, msg_idx, sampled=False, content=True)
-
-    @staticmethod
-    def _text_of(content: Any) -> str:
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            return "".join(
-                item if isinstance(item, str) else item.get("text", "")
-                for item in content
-                if isinstance(item, str)
-                or (isinstance(item, dict) and item.get("type") == "text")
-            )
-        return ""
+                stream.media.append(
+                    MediaPlaceholder("image", len(stream.tokens) - 1, part)
+                )
+            else:
+                stream.text(part["text"], msg_idx, sampled=sampled, content=True)
 
     # ── system preamble ─────────────────────────────────────────────────
 
@@ -419,27 +360,22 @@ class MuseGlimmerRenderer:
         stream.special(self._start, i, sampled=False, content=False)
         stream.text("system", i, sampled=False, content=False)
         stream.special(self._message, i, sampled=False, content=False)
-        content = msg.get("content")
+        content = msg["content"]
         # The template normalises the rendered body, joining adjacent text
         # parts but retaining image markers between otherwise adjacent words.
-        parts: list[str | None] = [""]
-        if isinstance(content, list):
-            for item in content:
-                if isinstance(item, dict) and item.get("type") in _IMAGE_TYPES:
-                    parts.extend([None, ""])
-                else:
-                    parts[-1] = (parts[-1] or "") + self._text_of([item])
-        else:
-            parts = [self._text_of(content)]
-        parts = [
-            self._normalise_effort(part) if part is not None else None for part in parts
-        ]
-        for part in parts:
-            if part is None:
-                stream.special(self._patch, i, sampled=False, content=True)
+        texts, images = [""], []
+        for part in content if isinstance(content, list) else [{"text": content}]:
+            if is_image_part(part):
+                images.append(part)
+                texts.append("")
             else:
-                stream.text(part, i, sampled=False, content=True)
-        system_text = "".join("<|patch|>" if part is None else part for part in parts)
+                texts[-1] += part["text"]
+        texts = [self._normalise_effort(text) for text in texts]
+        for text, image in zip_longest(texts, images):
+            stream.text(text, i, sampled=False, content=True)
+            if image is not None:
+                self._emit_body(stream, [image], i, sampled=False)
+        system_text = "<|patch|>".join(texts)
         tail = ""
         if "reasoning strength" not in system_text.lower():
             tail = "\n\n" + self._reasoning_line()
@@ -463,7 +399,7 @@ class MuseGlimmerRenderer:
         stream.special(self._start, i, sampled=False, content=False)
         stream.text("user", i, sampled=False, content=False)
         stream.special(self._message, i, sampled=False, content=False)
-        self._emit_body(stream, msg.get("content"), i, sampled=False)
+        self._emit_body(stream, msg["content"], i, sampled=False)
         stream.special(self._eot, i, sampled=False, content=False)
 
     def _emit_tool(self, stream: _TokenStream, msg: Message, i: int, name: str) -> None:
@@ -471,7 +407,7 @@ class MuseGlimmerRenderer:
         stream.text(f"tool {name}", i, sampled=False, content=False)
         stream.special(self._message, i, sampled=False, content=False)
         stream.text(f'<tool_output name="{name}">\n', i, sampled=False, content=False)
-        self._emit_body(stream, msg.get("content"), i, sampled=False)
+        self._emit_body(stream, msg["content"], i, sampled=False)
         stream.text("\n</tool_output>", i, sampled=False, content=False)
         stream.special(self._eot, i, sampled=False, content=False)
 
@@ -515,7 +451,7 @@ class MuseGlimmerRenderer:
             stream.special(self._message, i, sampled=True, content=True)
 
         opener_sampled = continues
-        reasoning = msg.get("reasoning_content")
+        reasoning = message_reasoning(msg)
         if reasoning:
             header("self", opener_sampled)
             stream.text(reasoning, i, sampled=True, content=True)
@@ -538,14 +474,7 @@ class MuseGlimmerRenderer:
                 opener_sampled = True
             return end
 
-        content = msg.get("content")
-        if isinstance(content, list) and any(
-            isinstance(item, dict) and item.get("type") not in (None, "text")
-            for item in content
-        ):
-            raise NotImplementedError(
-                "MuseGlimmerRenderer renders only text in assistant messages"
-            )
+        content = msg["content"]
         recipient = msg.get("recipient") or "user"
         end_turn = msg.get("end_turn")
         if end_turn is None:
@@ -558,17 +487,13 @@ class MuseGlimmerRenderer:
 
     # ── public API ──────────────────────────────────────────────────────
 
-    def render(
+    def _render_messages(
         self,
         messages: list[Message],
         *,
         tools: list[ToolSpec] | None = None,
         add_generation_prompt: bool = False,
-        process_multimodal: bool = True,
     ) -> RenderedTokens:
-        if not messages:
-            raise ValueError("No messages provided.")
-        self._validate_media(messages, process_multimodal=process_multimodal)
         stream = _TokenStream(self._tokenizer)
         stream.special(self._bos, -1, sampled=False, content=False)
         if not any(m.get("role") == "system" for m in messages):
@@ -598,21 +523,6 @@ class MuseGlimmerRenderer:
             stream.special(self._start, -1, sampled=False, content=False)
             stream.text("assistant", -1, sampled=False, content=False)
         return stream.rendered(messages)
-
-    def render_ids(
-        self,
-        messages: list[Message],
-        *,
-        tools: list[ToolSpec] | None = None,
-        add_generation_prompt: bool = False,
-        process_multimodal: bool = True,
-    ) -> list[int]:
-        return self.render(
-            messages,
-            tools=tools,
-            add_generation_prompt=add_generation_prompt,
-            process_multimodal=process_multimodal,
-        ).token_ids
 
     def get_stop_token_ids(self) -> list[int]:
         return [self._eot, self._end_of_text]
@@ -789,8 +699,8 @@ class MuseGlimmerRenderer:
             for p in _PARAM_RE.finditer(m.group("body")):
                 value = p.group("value")
                 try:
-                    value = json.loads(value)
-                except (json.JSONDecodeError, ValueError):
+                    value = load_json(value)
+                except ValueError:
                     pass
                 arguments[p.group("key")] = value
             calls.append(
@@ -819,23 +729,14 @@ class MuseGlimmerRenderer:
             )
         return calls
 
-    def bridge_to_next_turn(
+    def _bridge(
         self,
         previous_prompt_ids: list[int],
         previous_completion_ids: list[int],
         new_messages: list[Message],
         *,
         tools: list[ToolSpec] | None = None,
-        previous_multi_modal_data: MultiModalData | None = None,
-        process_multimodal: bool = True,
     ) -> RenderedTokens | None:
-        self._validate_media(new_messages, process_multimodal=process_multimodal)
-        if (
-            not previous_prompt_ids
-            or not new_messages
-            or reject_assistant_in_extension(new_messages)
-        ):
-            return None
         # A new system message would remove the default preamble from the prefix.
         if any(m.get("role") == "system" for m in new_messages):
             return None
@@ -875,20 +776,6 @@ class MuseGlimmerRenderer:
                 ]
             completion.append(self._eot)
 
-        # ATEM carries no call IDs, so a bridge cannot associate unnamed results
-        # with distinct function names. Full rendering can use the history's IDs.
-        unnamed = [
-            m for m in new_messages if m.get("role") == "tool" and not m.get("name")
-        ]
-        names: list[str] = []
-        if unnamed:
-            parsed = self.parse_response(
-                previous_completion_ids, tools=tools, prompt_ids=previous_prompt_ids
-            )
-            names = [c.name for c in parsed.tool_calls if c.name]
-            if len(names) != len(unnamed) or len(set(names)) > 1:
-                return None
-
         previous = list(previous_prompt_ids) + completion
         stream = _TokenStream(self._tokenizer)
         for i, msg in enumerate(new_messages):
@@ -896,8 +783,7 @@ class MuseGlimmerRenderer:
             if role == "user":
                 self._emit_user(stream, msg, i)
             elif role == "tool":
-                name = msg.get("name") or names.pop(0)
-                self._emit_tool(stream, msg, i, str(name))
+                self._emit_tool(stream, msg, i, str(msg["name"]))
             else:
                 return None
         stream.special(self._start, -1, sampled=False, content=False)
@@ -910,4 +796,5 @@ class MuseGlimmerRenderer:
             is_content=ext.is_content,
             message_roles=ext.message_roles,
             message_tool_names=ext.message_tool_names,
+            media=[replace(m, offset=m.offset + len(previous)) for m in ext.media],
         )

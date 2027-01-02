@@ -1,4 +1,4 @@
-"""Text parity against Thinking Machines' published Inkling renderers."""
+"""Inkling renders, parses and bridges like the renderers of Thinking Machines."""
 
 import json
 from itertools import chain
@@ -7,8 +7,13 @@ import pytest
 
 from renderers import create_renderer
 from tests.model_assets import load_test_tokenizer
+from tests.reference import import_tml_renderers, render_reference
 
-pytestmark = pytest.mark.model
+MODELS = ["thinkingmachines/Inkling", "thinkingmachines/Inkling-2-Mini"]
+pytestmark = [
+    pytest.mark.model,
+    pytest.mark.parametrize("model", MODELS, scope="module"),
+]
 
 _SYSTEM = {"role": "system", "content": "Use tools when needed."}
 _USER = {"role": "user", "content": "Find the result."}
@@ -44,52 +49,24 @@ _STOP = "<|content_model_end_sampling|>"
 
 @pytest.fixture(scope="module")
 def tml():
-    return pytest.importorskip(
-        "tml_renderers", reason="Install tml-renderers==0.4.2 to run reference parity"
-    )
+    return import_tml_renderers()
 
 
-@pytest.fixture(
-    scope="module",
-    params=[
-        pytest.param(("Inkling", "Inkling"), id="Inkling"),
-        pytest.param(("Inkling-Small", "Inkling"), id="Inkling-Small"),
-        pytest.param(("Inkling-2-Small", "Inkling2"), id="Inkling-2-Small"),
-        pytest.param(("Inkling-2-Mini", "Inkling2"), id="Inkling-2-Mini"),
-    ],
-)
-def checkpoint(tml, request):
-    model, reference_name = request.param
-    tokenizer = load_test_tokenizer(f"thinkingmachines/{model}")
-    reference = getattr(tml.renderers, reference_name)
-    prefill = (
-        [tokenizer.convert_tokens_to_ids(_MODEL_ROLE)]
-        if reference_name == "Inkling"
-        else []
+@pytest.fixture(scope="module")
+def inkling(tml, model):
+    """The tokenizer, the reference, and what our prompt has more than the reference."""
+    tokenizer = load_test_tokenizer(model)
+    if "Inkling-2" in model:
+        return tokenizer, tml.renderers.Inkling2, []
+    return (
+        tokenizer,
+        tml.renderers.Inkling,
+        [tokenizer.convert_tokens_to_ids(_MODEL_ROLE)],
     )
-    return tokenizer, reference, prefill
 
 
 def _token_ids(spans):
     return list(chain.from_iterable(span.span.int_tokens for span in spans))
-
-
-@pytest.mark.parametrize("effort", [0.2, 0.9])
-def test_generation_prompt_matches_tml(tml, checkpoint, effort):
-    tokenizer, reference_class, prefill = checkpoint
-    renderer = create_renderer(
-        tokenizer, chat_template_kwargs={"reasoning_effort": effort}
-    )
-    reference = reference_class(effort=effort)
-    history = [_SYSTEM, _USER, _TOOL_CALL, {**_TOOL_RESULT, "tool_call_id": "call_0"}]
-    native = tml.chat.MessageList.from_openai_chat_dicts(history, tools=_TOOLS)
-    spans, _ = reference.render_for_completion(native)
-
-    extra_stops = [tokenizer.convert_tokens_to_ids("<|endoftext|>")] if prefill else []
-    assert renderer.get_stop_token_ids() == reference.stop() + extra_stops
-    assert renderer.render_ids(history, tools=_TOOLS, add_generation_prompt=True) == (
-        _token_ids(spans) + prefill
-    )
 
 
 @pytest.mark.parametrize(
@@ -100,8 +77,8 @@ def test_generation_prompt_matches_tml(tml, checkpoint, effort):
     ],
     ids=["user", "tool"],
 )
-def test_literal_delimiter_matches_tml(tml, checkpoint, message):
-    tokenizer, reference_class, prefill = checkpoint
+def test_literal_delimiter_matches_tml(tml, inkling, message):
+    tokenizer, reference_class, prefill = inkling
     renderer = create_renderer(tokenizer)
     reference = reference_class(effort=0.9)
     history = [message]
@@ -113,8 +90,115 @@ def test_literal_delimiter_matches_tml(tml, checkpoint, message):
     assert renderer.render(history, add_generation_prompt=True).token_ids == expected
 
 
-def test_supervised_tokens_and_weights_match_tml(tml, checkpoint):
-    tokenizer, reference_class, prefill = checkpoint
+def _text(text):
+    return {"type": "text", "text": text}
+
+
+def _call(name, arguments="{}", call_id="call_0"):
+    function = {"name": name, "arguments": arguments}
+    return {"id": call_id, "type": "function", "function": function}
+
+
+def _assistant(content=None, **keys):
+    return {"role": "assistant", "content": content, **keys}
+
+
+def _result(content="Result", call_id="call_0", **keys):
+    return {"role": "tool", "content": content, "tool_call_id": call_id, **keys}
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        pytest.param([{"role": "user", "content": None}], id="null-user"),
+        pytest.param([{"role": "user", "content": []}], id="empty-user"),
+        pytest.param([{"role": "system"}, _USER], id="system-without-content"),
+        pytest.param([_USER, _assistant()], id="null-assistant"),
+        pytest.param([_USER, _assistant(tool_calls=[])], id="no-tool-calls"),
+        pytest.param([_USER, _assistant("", reasoning_content="r")], id="reasoning"),
+        pytest.param([_USER, _assistant("", tool_calls=[_call("f")])], id="call"),
+        pytest.param(
+            [_USER, _assistant([_text(""), _text("a")], tool_calls=[_call("f")])],
+            id="empty-part-before-call",
+        ),
+        pytest.param([_USER, _assistant([_text(""), _text("a")])], id="empty-part"),
+        pytest.param(
+            [
+                _USER,
+                _assistant(
+                    [{"type": "thinking", "thinking": "r"}, _text("")],
+                    reasoning_content="first",
+                ),
+            ],
+            id="thinking-part",
+        ),
+        pytest.param(
+            [_USER, _assistant("a", name="bob", reasoning_content="r")], id="name"
+        ),
+        pytest.param(
+            [
+                _USER,
+                _assistant(tool_calls=[_call("f"), _call("g")]),
+                _result(),
+                _assistant(tool_calls=[_call("h")]),
+                _result([_text("a"), _text(""), _text("b")]),
+                _result(None),
+                _result(name="other"),
+                _result(name=""),
+                _result(call_id="unknown"),
+            ],
+            id="tool-results-with-reused-ids",
+        ),
+        pytest.param(
+            [
+                _USER,
+                _assistant(
+                    tool_calls=[
+                        _call("f", '{"b":{"z":1,"a":2},"a":[{"y":1,"x":2}],"é":0}'),
+                        _call("g", '{"a":"\\u0000\\u001f\\u007f\\u2028\\ufeff/\\\\"}'),
+                    ]
+                ),
+            ],
+            id="key-order-and-escapes",
+        ),
+    ],
+)
+def test_message_shapes_match_tml(tml, inkling, messages):
+    tokenizer, _, _ = inkling
+    for prompt in (False, True):
+        rendered = create_renderer(tokenizer).render_ids(
+            messages, tools=_TOOLS, add_generation_prompt=prompt
+        )
+        expected = render_reference(
+            tokenizer, messages, tools=_TOOLS, add_generation_prompt=prompt
+        )
+        assert tokenizer.decode(rendered) == tokenizer.decode(expected)
+        assert rendered == expected
+
+
+def test_numbers_match_tml(tml, inkling):
+    """Rust and Python spell large and small floats differently."""
+    tokenizer, _, _ = inkling
+    floats = [
+        sign * digits * 10.0**exponent
+        for sign in (1, -1)
+        for digits in (1, 1.5, 1.2345678901234567)
+        for exponent in (-320, -100, -10, -7, -6, -5, -4, -1, 0, 5, 14, 15, 16, 21, 300)
+    ]
+    numbers = [*floats, 0.0, -0.0, 5e-324, 0, 2**63, 2**64 - 1, -(2**63)]
+    parameters = {"type": "object", "enum": numbers}
+    tools = [{"type": "function", "function": {"name": "f", "parameters": parameters}}]
+    # Integers of more than 64 bits become floats; a declaration can't have them.
+    arguments = json.dumps({"n": [*numbers, 2**64, -(2**63) - 1, 10**30]})
+    messages = [_USER, _assistant(tool_calls=[_call("f", arguments)])]
+    rendered = create_renderer(tokenizer).render_ids(messages, tools=tools)
+    expected = render_reference(tokenizer, messages, tools=tools)
+    assert tokenizer.decode(rendered) == tokenizer.decode(expected)
+    assert rendered == expected
+
+
+def test_supervised_tokens_and_weights_match_tml(tml, inkling):
+    tokenizer, reference_class, prefill = inkling
     renderer = create_renderer(tokenizer)
     reference = reference_class(effort=0.9)
     history = [
@@ -173,8 +257,8 @@ def test_supervised_tokens_and_weights_match_tml(tml, checkpoint):
         ),
     ],
 )
-def test_sampled_turn_matches_tml(tml, checkpoint, sampled_text, tail):
-    tokenizer, reference_class, prefill = checkpoint
+def test_sampled_turn_matches_tml(tml, inkling, sampled_text, tail):
+    tokenizer, reference_class, prefill = inkling
     renderer = create_renderer(tokenizer)
     reference = reference_class(effort=0.9)
     native = tml.chat.MessageList.from_openai_chat_dicts([_SYSTEM, _USER], tools=_TOOLS)

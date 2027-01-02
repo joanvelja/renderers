@@ -6,21 +6,17 @@ except ImportError:
     # installs always have it.
     __version__ = "0+unknown"
 
-from typing import TYPE_CHECKING
 
 from renderers.base import (
     MULTIMODAL_MODELS,
-    ChatTemplateTokenizer,
     Content,
     ContentPart,
     ImagePart,
     Message,
-    MultiModalData,
     MultimodalRenderer,
     OffsetTokenizer,
     ParsedResponse,
     ParsedToolCall,
-    PlaceholderRange,
     RenderedConversation,
     RenderedTokens,
     RenderedTrainingSample,
@@ -49,11 +45,11 @@ from renderers.configs import (
     AutoRendererConfig,
     BaseRendererConfig,
     CustomRendererConfig,
+    DeepSeekR10528RendererConfig,
     DeepSeekR1RendererConfig,
     DeepSeekV3RendererConfig,
     DeepSeekV4RendererConfig,
     DeepSeekV41RendererConfig,
-    DefaultRendererConfig,
     Gemma4RendererConfig,
     GLM5RendererConfig,
     GLM45RendererConfig,
@@ -64,6 +60,7 @@ from renderers.configs import (
     Hy3RendererConfig,
     Inkling2RendererConfig,
     InklingRendererConfig,
+    Intellect3RendererConfig,
     Intellect4RendererConfig,
     KimiK2RendererConfig,
     KimiK25RendererConfig,
@@ -78,7 +75,9 @@ from renderers.configs import (
     Nemotron3UltraRendererConfig,
     Nemotron35RendererConfig,
     PrimeQwen3RendererConfig,
+    Qwen3Instruct2507RendererConfig,
     Qwen3RendererConfig,
+    Qwen3Thinking2507RendererConfig,
     Qwen3VLRendererConfig,
     Qwen35RendererConfig,
     Qwen36RendererConfig,
@@ -89,23 +88,17 @@ from renderers.configs import (
 )
 from renderers.custom import custom_renderer_config, load_custom_renderer, load_target
 
-if TYPE_CHECKING:
-    from renderers.client import MalformedGenerateResponseError, OverlongPromptError
-
-# Concrete renderer classes and the HTTP client's errors are lazy-loaded so that
-# consumers needing only the config layer (``RendererConfig`` discriminated union)
-# import neither every renderer module nor the OpenAI client. Renderer tokenizer
-# annotations use the local ``Tokenizer`` protocols, so resolving a text renderer
-# remains safe when the optional
-# ``transformers`` dependency is absent. ``__getattr__`` (PEP 562) resolves the
-# names on first attribute access, while ``renderers.base._populate_registry``
-# handles lazy registration for ``create_renderer``.
+# Concrete renderer classes are lazy-loaded so that consumers needing only the
+# config layer (``RendererConfig`` discriminated union) don't import every
+# renderer module. ``__getattr__`` (PEP 562) resolves the names on first
+# attribute access, while ``renderers.base._populate_registry`` handles lazy
+# registration for ``create_renderer``.
 _LAZY_EXPORTS: dict[str, str] = {
+    "DeepSeekR10528Renderer": "renderers.deepseek_r1",
     "DeepSeekR1Renderer": "renderers.deepseek_r1",
     "DeepSeekV3Renderer": "renderers.deepseek_v3",
     "DeepSeekV4Renderer": "renderers.deepseek_v4",
     "DeepSeekV41Renderer": "renderers.deepseek_v41",
-    "DefaultRenderer": "renderers.default",
     "GLM45Renderer": "renderers.glm45",
     "GLM51Renderer": "renderers.glm5",
     "GLM53FlashRenderer": "renderers.glm5",
@@ -116,6 +109,7 @@ _LAZY_EXPORTS: dict[str, str] = {
     "Hy3Renderer": "renderers.hy3",
     "Inkling2Renderer": "renderers.inkling2",
     "InklingRenderer": "renderers.inkling",
+    "Intellect3Renderer": "renderers.intellect3",
     "Intellect4Renderer": "renderers.intellect4",
     "KimiK25Renderer": "renderers.kimi_k25",
     "KimiK2Renderer": "renderers.kimi_k2",
@@ -124,19 +118,19 @@ _LAZY_EXPORTS: dict[str, str] = {
     "LagunaXS21Renderer": "renderers.laguna_xs2",
     "LagunaXS2Renderer": "renderers.laguna_xs2",
     "Llama3Renderer": "renderers.llama_3",
-    "MalformedGenerateResponseError": "renderers.client",
     "MiniMaxM2Renderer": "renderers.minimax_m2",
     "MuseGlimmerRenderer": "renderers.muse_glimmer",
     "Nemotron35Renderer": "renderers.nemotron3",
     "Nemotron3Renderer": "renderers.nemotron3",
     "Nemotron3UltraRenderer": "renderers.nemotron3",
-    "OverlongPromptError": "renderers.client",
     "PrimeQwen3Renderer": "renderers.prime_qwen3",
     "Qwen35Renderer": "renderers.qwen35",
     "Qwen36Renderer": "renderers.qwen36",
     "Qwen38Renderer": "renderers.qwen38",
     "Qwen4Renderer": "renderers.qwen4",
+    "Qwen3Instruct2507Renderer": "renderers.qwen3",
     "Qwen3Renderer": "renderers.qwen3",
+    "Qwen3Thinking2507Renderer": "renderers.qwen3",
     "Qwen3VLRenderer": "renderers.qwen3_vl",
 }
 
@@ -159,10 +153,11 @@ def __dir__() -> list[str]:
 __all__ = [
     "AutoRendererConfig",
     "BaseRendererConfig",
-    "ChatTemplateTokenizer",
     "Content",
     "ContentPart",
     "CustomRendererConfig",
+    "DeepSeekR10528Renderer",
+    "DeepSeekR10528RendererConfig",
     "DeepSeekR1Renderer",
     "DeepSeekR1RendererConfig",
     "DeepSeekV3Renderer",
@@ -171,8 +166,6 @@ __all__ = [
     "DeepSeekV4RendererConfig",
     "DeepSeekV41Renderer",
     "DeepSeekV41RendererConfig",
-    "DefaultRenderer",
-    "DefaultRendererConfig",
     "GLM45Renderer",
     "GLM45RendererConfig",
     "GLM51Renderer",
@@ -194,6 +187,8 @@ __all__ = [
     "Inkling2RendererConfig",
     "InklingRenderer",
     "InklingRendererConfig",
+    "Intellect3Renderer",
+    "Intellect3RendererConfig",
     "Intellect4Renderer",
     "Intellect4RendererConfig",
     "KimiK25Renderer",
@@ -211,11 +206,9 @@ __all__ = [
     "Llama3Renderer",
     "Llama3RendererConfig",
     "MULTIMODAL_MODELS",
-    "MalformedGenerateResponseError",
     "Message",
     "MiniMaxM2Renderer",
     "MiniMaxM2RendererConfig",
-    "MultiModalData",
     "MultimodalRenderer",
     "MuseGlimmerRenderer",
     "MuseGlimmerRendererConfig",
@@ -226,10 +219,8 @@ __all__ = [
     "Nemotron3UltraRenderer",
     "Nemotron3UltraRendererConfig",
     "OffsetTokenizer",
-    "OverlongPromptError",
     "ParsedResponse",
     "ParsedToolCall",
-    "PlaceholderRange",
     "PrimeQwen3Renderer",
     "PrimeQwen3RendererConfig",
     "Qwen35Renderer",
@@ -238,8 +229,12 @@ __all__ = [
     "Qwen36RendererConfig",
     "Qwen38Renderer",
     "Qwen38RendererConfig",
+    "Qwen3Instruct2507Renderer",
+    "Qwen3Instruct2507RendererConfig",
     "Qwen3Renderer",
     "Qwen3RendererConfig",
+    "Qwen3Thinking2507Renderer",
+    "Qwen3Thinking2507RendererConfig",
     "Qwen3VLRenderer",
     "Qwen3VLRendererConfig",
     "Qwen4Renderer",

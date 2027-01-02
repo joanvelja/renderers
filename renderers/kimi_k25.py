@@ -23,27 +23,26 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from typing import Any
 
 from renderers.reasoning import scan_reasoning, prompt_ends_in_reasoning
 
 from renderers.base import (
     Message,
-    MultiModalData,
     ParsedResponse,
     ParsedToolCall,
-    PlaceholderRange,
     RenderedTokens,
+    Tokenizer,
     ToolCallParseStatus,
     ToolSpec,
-    Tokenizer,
-    _content_mask_or_empty,
-    _require_transformers,
-    extract_message_tool_names,
-    reject_assistant_in_extension,
+    load_json,
+    message_reasoning,
     resolve_thinking_retention,
     should_rerender_for_thinking_retention,
     trim_to_turn_close,
+    unmark_prefill,
+    name_and_arguments,
 )
 from renderers.configs import KimiK25RendererConfig
 from renderers.parsing import (
@@ -51,12 +50,8 @@ from renderers.parsing import (
     _reasoning_end_token_index,
     parse_kimi_k2_section,
 )
-from renderers.qwen3_vl import (
-    _image_hash,
-    _is_image_part,
-    _is_video_part,
-    _load_pil_image,
-)
+from renderers.media import is_image_part, text_of
+from renderers.stream import TokenRenderer, TokenStream
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -218,14 +213,28 @@ class _ArrayType(_BaseType):
 
 
 class _EnumType(_BaseType):
+    _PYTHON_TYPES: dict[Any, Any] = {
+        "string": str,
+        "number": (int, float),
+        "integer": int,
+        "boolean": bool,
+    }
+
     def __init__(self, schema: dict[str, Any]):
         super().__init__(schema)
         self.enum = schema["enum"]
+        declared = schema.get("type")
+        if isinstance(declared, list):
+            if len(declared) > 2 or (len(declared) == 2 and "null" not in declared):
+                raise ValueError(f"Enum type {declared} is not supported")
+            declared = next((t for t in declared if t != "null"), "null")
+        expected = self._PYTHON_TYPES.get(declared, object)
+        for value in self.enum:
+            if value is not None and not isinstance(value, expected):
+                raise ValueError(f"Enum value {value} is not a {declared}")
 
     def to_typescript_style(self, indent: str = "") -> str:
-        return " | ".join(
-            f'"{e}"' if isinstance(e, str) else json.dumps(e) for e in self.enum
-        )
+        return " | ".join(f'"{e}"' if isinstance(e, str) else str(e) for e in self.enum)
 
 
 class _AnyOfType(_BaseType):
@@ -295,8 +304,10 @@ class _TypedParam:
     def to_typescript_style(self, indent: str = "") -> str:
         comments = self.type_.format_docstring(indent)
         if self.default is not None:
-            default_repr = json.dumps(self.default, ensure_ascii=False)
-            comments += f"{indent}// Default: {default_repr}\n"
+            default = self.default
+            if not isinstance(default, (int, float)):  # these print as in Python
+                default = json.dumps(default, ensure_ascii=False)
+            comments += f"{indent}// Default: {default}\n"
         opt = "?" if self.optional else ""
         return (
             comments
@@ -407,6 +418,28 @@ def _encode_tools_typescript(tools: list[ToolSpec]) -> str:
         return ""
     functions_str = "\n".join(functions)
     return "# Tools\n\n## functions\nnamespace functions {\n" + functions_str + "\n}\n"
+
+
+def _sort_keys(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {k: _sort_keys(v) for k, v in sorted(value.items())}
+    if isinstance(value, list):
+        return [_sort_keys(item) for item in value]
+    return value
+
+
+def _declare_tools(tools: list[ToolSpec]) -> str:
+    """Declare ``tools`` as the official tokenizer does.
+
+    That is TypeScript, or JSON when a schema has something that the TypeScript
+    converter does not know, such as ``oneOf`` or ``const``.
+    """
+    tools = _sort_keys(tools)
+    try:
+        declaration = _encode_tools_typescript(tools)
+    except Exception:  # noqa: BLE001 - the official tokenizer catches all, too
+        declaration = ""
+    return declaration or json.dumps(tools, separators=(",", ":"), ensure_ascii=False)
 
 
 # ---------------------------------------------------------------------------
@@ -540,14 +573,16 @@ def _parse_kimi_k2_response(
                 arguments: dict[str, Any] | str
                 invalid_json = False
                 try:
-                    arguments = json.loads(args_str)
-                except json.JSONDecodeError:
+                    arguments = load_json(args_str)
+                except ValueError:
                     arguments = args_str
                     invalid_json = True
                 if not func_name:
                     status = ToolCallParseStatus.MISSING_NAME
                 elif invalid_json:
                     status = ToolCallParseStatus.INVALID_JSON
+                elif not isinstance(arguments, dict):
+                    status = ToolCallParseStatus.MALFORMED_STRUCTURE
                 else:
                     status = ToolCallParseStatus.OK
                 tool_calls.append(
@@ -576,7 +611,7 @@ def _parse_kimi_k2_response(
 # ---------------------------------------------------------------------------
 
 
-class KimiK25Renderer:
+class KimiK25Renderer(TokenRenderer):
     """Deterministic message → token renderer for Kimi K2.5 models.
 
     Renders to the same ``<|im_*|>`` format as Kimi K2 but adds:
@@ -599,17 +634,12 @@ class KimiK25Renderer:
         # Completing a tool cycle strips its earlier reasoning, even with thinking=False.
         return False
 
-    supports_process_multimodal = True
-
     def __init__(
         self,
         tokenizer: Tokenizer,
         config: KimiK25RendererConfig | None = None,
-        *,
-        processor: Any = None,
     ):
         self._tokenizer = tokenizer
-        self._processor = processor
         self.config = config or KimiK25RendererConfig()
         self.effective_thinking_retention = resolve_thinking_retention(
             self.config,
@@ -632,10 +662,7 @@ class KimiK25Renderer:
 
         # Media tokens for vision support. The K2.5 chat template wraps each
         # image with ``<|media_begin|>image<|media_content|><|media_pad|><|media_end|>``
-        # (literal text "image" between the two specials). Unlike Qwen-VL,
-        # only ONE ``<|media_pad|>`` lands in ``input_ids`` per image — the
-        # model expands per-patch internally from ``pixel_values`` /
-        # ``grid_thws``. ``mm_placeholders.length`` is therefore 1 per image.
+        # (literal text "image" between the two specials).
         self._media_begin = self._token_id("<|media_begin|>")
         self._media_content = self._token_id("<|media_content|>")
         self._media_pad = self._token_id("<|media_pad|>")
@@ -644,102 +671,24 @@ class KimiK25Renderer:
         # The stop token for generation
         self._endoftext: int | None = self._try_token_id("<|endoftext|>")
 
-        # Per-instance image-processor cache (FIFO-bounded). Same shape as
-        # ``Qwen3VLRenderer._image_cache`` — keyed by content hash, value is
-        # ``(processor_out, num_patches)``. ``num_patches`` is informational
-        # for Kimi (we emit a single placeholder regardless), but kept for
-        # consistency / debugging.
-        self._image_cache: dict[str, tuple[Any, int]] = {}
+    media_kinds = ("image",)
+    media_roles = ("system", "developer", "user", "tool")
 
     @property
     def mm_token_type_id_map(self) -> dict[int, int]:
-        """Token-id → modality marker. For Kimi K2.5 only ``<|media_pad|>``
-        carries an image marker (1); the model expands per-patch attention
-        internally from ``pixel_values``."""
+        """``<|media_pad|>`` stands for an image (1)."""
         return {self._media_pad: 1}
-
-    def _get_processor(self):
-        if self._processor is not None:
-            return self._processor
-        name = getattr(self._tokenizer, "name_or_path", None)
-        if not name:
-            raise RuntimeError(
-                "KimiK25Renderer needs a processor to render image content. "
-                "Pass `processor=AutoProcessor.from_pretrained(name, trust_remote_code=True, "
-                "revision=<pinned sha>)` to the constructor, or load the tokenizer with a "
-                "known name_or_path so the processor can be auto-loaded."
-            )
-        # Kimi's processor is custom Python in the model repo and requires
-        # trust_remote_code=True, so auto-loading delegates to AutoProcessor
-        # with that flag.
-        transformers = _require_transformers("Auto-loading a Kimi K2.5 processor")
-        self._processor = transformers.AutoProcessor.from_pretrained(
-            name, trust_remote_code=True
-        )
-        return self._processor
-
-    def _process_image(self, part: dict[str, Any]):
-        """Resolve, process, and characterize a single image part for Kimi K2.5.
-
-        Returns ``(pil, processor_out, num_patches, image_hash)`` where
-        ``processor_out`` contains ``pixel_values`` and ``grid_thws``
-        (Kimi's keys; differ from Qwen-VL's ``image_grid_thw``). Single
-        ``<|media_pad|>`` per image in the token stream; the patch count
-        is informational only.
-        """
-        pil = _load_pil_image(part)
-        h = _image_hash(pil)
-        cached = self._image_cache.get(h)
-        if cached is not None:
-            out, num_patches = cached
-            return pil, out, num_patches, h
-        proc = self._get_processor()
-        img_proc = proc.image_processor
-        # Kimi's vision processor takes a media-dict shape, not raw PIL.
-        media_item = {"type": "image", "image": pil}
-        out = img_proc.preprocess([media_item], return_tensors="np")
-        # Patch count via the processor's own calculator (matches the
-        # model's per-patch attention count); kept for debugging.
-        num_patches = int(img_proc.media_tokens_calculator(media_item))
-        if len(self._image_cache) >= self.config.image_cache_max:
-            self._image_cache.pop(next(iter(self._image_cache)))
-        self._image_cache[h] = (out, num_patches)
-        return pil, out, num_patches, h
 
     # ------------------------------------------------------------------
     # Token helpers
     # ------------------------------------------------------------------
 
-    def _token_id(self, token: str) -> int:
-        tid = self._tokenizer.convert_tokens_to_ids(token)
-        assert isinstance(tid, int) and tid != self._tokenizer.unk_token_id, (
-            f"Special token {token!r} not found in tokenizer vocabulary"
-        )
-        return tid
-
-    def _try_token_id(self, token: str) -> int | None:
-        """Return token ID or None if not in vocabulary (used for optional tokens)."""
-        tid = self._tokenizer.convert_tokens_to_ids(token)
-        if not isinstance(tid, int) or tid == self._tokenizer.unk_token_id:
-            return None
-        return tid
-
-    def _encode(self, text: str) -> list[int]:
-        if not text:
-            return []
-        return self._tokenizer.encode(text, add_special_tokens=False)
-
-    # ------------------------------------------------------------------
-    # Core render
-    # ------------------------------------------------------------------
-
-    def render(
+    def _render_messages(
         self,
         messages: list[Message],
         *,
         tools: list[ToolSpec] | None = None,
         add_generation_prompt: bool = False,
-        process_multimodal: bool = True,
     ) -> RenderedTokens:
         """Render messages to tokens, matching the K2.5 chat template.
 
@@ -754,9 +703,6 @@ class KimiK25Renderer:
           - Generation prompt: ``<|im_assistant|>assistant<|im_middle|>``
             + ``<think>`` (or ``<think></think>`` when thinking off)
         """
-        if not messages:
-            raise ValueError("No messages provided.")
-
         # Hist/suffix split — assistants up to and including the last
         # non-tool-call assistant strip reasoning_content, those after
         # preserve it (matches the template's hist_msgs vs suffix_msgs).
@@ -767,225 +713,90 @@ class KimiK25Renderer:
                 last_non_tc_assistant = k
                 break
 
-        tokens: list[int] = []
-        indices: list[int] = []
-        sampled: list[bool] = []
-        content_mask: list[bool] = []
-        mm_hashes: dict[str, list[str]] = {}
-        mm_placeholders: dict[str, list[PlaceholderRange]] = {}
-        mm_items: dict[str, list[dict[str, Any]]] = {}
-
-        def emit_ids(
-            ids: list[int], msg_idx: int, *, is_sampled: bool, is_content: bool
-        ) -> None:
-            tokens.extend(ids)
-            indices.extend([msg_idx] * len(ids))
-            sampled.extend([is_sampled] * len(ids))
-            content_mask.extend([is_content] * len(ids))
-
-        def emit_special(
-            token_id: int, msg_idx: int, *, is_sampled: bool, is_content: bool
-        ) -> None:
-            tokens.append(token_id)
-            indices.append(msg_idx)
-            sampled.append(is_sampled)
-            content_mask.append(is_content)
-
-        def emit_text(
-            text: str, msg_idx: int, *, is_sampled: bool, is_content: bool
-        ) -> None:
-            emit_ids(
-                self._encode(text),
-                msg_idx,
-                is_sampled=is_sampled,
-                is_content=is_content,
-            )
-
-        def emit_image(
-            part: dict[str, Any],
-            msg_idx: int,
-            *,
-            is_sampled: bool,
-            is_content: bool,
-        ) -> None:
-            """Emit Kimi K2.5's image wrap and accumulate ``mm_data``.
-
-            Template-equivalent expansion per image:
-                ``<|media_begin|>image<|media_content|><|media_pad|><|media_end|>\\n``
-
-            Only one ``<|media_pad|>`` lands in ``input_ids`` (the model
-            handles per-patch attention internally from ``pixel_values`` +
-            ``grid_thws``), so ``mm_placeholders.length`` is 1 per image.
-            The trailing ``\\n`` after ``<|media_end|>`` is emitted by
-            Kimi's chat template after every image — kept here verbatim
-            for byte-parity, regardless of what follows (more images,
-            text, or the ``<|im_end|>`` close).
-
-            ``is_content`` attribution: ``<|media_pad|>`` represents
-            caller-provided image data — body. The wrap tokens
-            (``<|media_begin|>``, the literal ``"image"`` prose,
-            ``<|media_content|>``, ``<|media_end|>``, the trailing
-            ``\\n``) are template-injected scaffold.
-            """
-            if process_multimodal:
-                _, out, _num_patches, h = self._process_image(part)
-            else:
-                out = h = None
-            emit_special(
-                self._media_begin, msg_idx, is_sampled=is_sampled, is_content=False
-            )
-            emit_text("image", msg_idx, is_sampled=is_sampled, is_content=False)
-            emit_special(
-                self._media_content, msg_idx, is_sampled=is_sampled, is_content=False
-            )
-            offset = len(tokens)
-            emit_special(
-                self._media_pad,
-                msg_idx,
-                is_sampled=is_sampled,
-                is_content=is_content,
-            )
-            emit_special(
-                self._media_end, msg_idx, is_sampled=is_sampled, is_content=False
-            )
-            emit_text("\n", msg_idx, is_sampled=is_sampled, is_content=False)
-            if not process_multimodal:
-                return
-            assert out is not None and h is not None
-            mm_hashes.setdefault("image", []).append(h)
-            mm_placeholders.setdefault("image", []).append(
-                PlaceholderRange(offset=offset, length=1)
-            )
-            # ``grid_thws`` (Kimi) is the per-image equivalent of Qwen-VL's
-            # ``image_grid_thw``. Ship under Kimi's native key so the
-            # orchestrator's generic ``torch.cat``-based packer routes it
-            # directly into the model's forward kwargs.
-            mm_items.setdefault("image", []).append(
-                {
-                    "pixel_values": out["pixel_values"],
-                    "grid_thws": out["grid_thws"],
-                }
-            )
+        out = TokenStream(self._tokenizer)
 
         # ── Tool declaration prefix (comes first) ──
         # K2.5/K2.6's tokenizer auto-computes ``tools_ts_str`` and threads
-        # it into apply_chat_template, so the template's TS branch always
-        # fires when tools are present. Match that with our own TS encoder.
-        # The tools-TS body is recoverable from the ``tools`` argument, so
+        # it into apply_chat_template. Match that with our own TS encoder.
+        # The declaration is recoverable from the ``tools`` argument, so
         # we attribute the entire tool_declare emission as scaffold —
         # consistent with Qwen3's tools-header treatment.
         if tools:
-            tools_ts = _encode_tools_typescript(tools)
-            emit_special(self._im_system, -1, is_sampled=False, is_content=False)
-            emit_text("tool_declare", -1, is_sampled=False, is_content=False)
-            emit_special(self._im_middle, -1, is_sampled=False, is_content=False)
-            emit_text(tools_ts, -1, is_sampled=False, is_content=False)
-            emit_special(self._im_end, -1, is_sampled=False, is_content=False)
+            out.special(self._im_system)
+            out.text("tool_declare")
+            out.special(self._im_middle)
+            out.text(_declare_tools(tools))
+            out.special(self._im_end)
 
         # ── Iterate messages ─────────────────────────────────────────
         for i, msg in enumerate(messages):
             role = msg.get("role", "")
+            start = len(out.token_ids)
 
             # set_roles: role tag + role_name + <|im_middle|> — these are
             # template-injected scaffolding the model never samples (the
             # generation prompt emits them at inference for assistants;
             # user / system / tool roles are conversation history).
             if role == "user":
-                emit_special(self._im_user, i, is_sampled=False, is_content=False)
+                out.special(self._im_user, i)
             elif role == "assistant":
-                emit_special(self._im_assistant, i, is_sampled=False, is_content=False)
+                out.special(self._im_assistant, i)
             else:
-                emit_special(self._im_system, i, is_sampled=False, is_content=False)
+                out.special(self._im_system, i)
             role_name = msg.get("name") or role
-            emit_text(role_name, i, is_sampled=False, is_content=False)
-            emit_special(self._im_middle, i, is_sampled=False, is_content=False)
+            out.text(role_name, i)
+            out.special(self._im_middle, i)
 
             # Body
             if role == "assistant":
                 is_suffix = i > last_non_tc_assistant
                 self._render_assistant_body(
+                    out,
                     msg,
                     i,
                     is_suffix=is_suffix,
-                    emit_special=emit_special,
-                    emit_text=emit_text,
                 )
                 # ``<|im_end|>`` is the model's stop signal — it samples
                 # this to end its turn, so it is part of the sampled
                 # stream (and the assistant's body). Kimi K2.5 has no
                 # inter-turn ``\n`` separator (unlike Qwen3), so the
                 # turn-close token is the last sampled token.
-                emit_special(self._im_end, i, is_sampled=True, is_content=True)
+                out.special(self._im_end, i, is_sampled=True, is_content=True)
+                unmark_prefill(
+                    self._tokenizer,
+                    self._generation_prompt_ids(),
+                    out.token_ids,
+                    start,
+                    out.sampled_mask,
+                    out.is_content,
+                )
                 continue
             elif role == "tool":
                 self._render_tool_body(
+                    out,
                     msg,
                     i,
-                    emit_special=emit_special,
-                    emit_text=emit_text,
-                    emit_ids=emit_ids,
-                    emit_image=emit_image,
                 )
-            elif msg.get("content") is not None:
+            else:
                 # User / other content branches — images allowed. All
                 # non-assistant content is conversation history, never
                 # sampled by the model. The body is caller-provided, so
                 # ``is_content=True`` over the content emit.
                 self._emit_content(
-                    msg.get("content"),
+                    out,
+                    msg["content"],
                     i,
-                    emit_special,
-                    emit_text,
-                    emit_ids,
-                    emit_image=emit_image,
                     is_sampled=False,
                     is_content=True,
                 )
 
-            emit_special(self._im_end, i, is_sampled=False, is_content=False)
+            out.special(self._im_end, i)
 
         # ── Generation prompt ────────────────────────────────────────
         if add_generation_prompt:
-            emit_special(self._im_assistant, -1, is_sampled=False, is_content=False)
-            emit_text("assistant", -1, is_sampled=False, is_content=False)
-            emit_special(self._im_middle, -1, is_sampled=False, is_content=False)
-            if self.config.thinking:
-                # Prefill open <think> tag to trigger thinking mode
-                emit_text("<think>", -1, is_sampled=False, is_content=False)
-            else:
-                # Empty <think></think> to disable thinking
-                emit_text("<think></think>", -1, is_sampled=False, is_content=False)
+            out.ids(self._generation_prompt_ids())
 
-        mm_data: MultiModalData | None = None
-        if mm_hashes or mm_placeholders or mm_items:
-            mm_data = MultiModalData(
-                mm_hashes=mm_hashes,
-                mm_placeholders=mm_placeholders,
-                mm_items=mm_items,
-            )
-
-        return RenderedTokens(
-            token_ids=tokens,
-            message_indices=indices,
-            sampled_mask=sampled,
-            is_content=_content_mask_or_empty(self._tokenizer, content_mask),
-            message_roles=[m.get("role") or "" for m in messages],
-            message_tool_names=extract_message_tool_names(messages),
-            multi_modal_data=mm_data,
-        )
-
-    def render_ids(
-        self,
-        messages: list[Message],
-        *,
-        tools: list[ToolSpec] | None = None,
-        add_generation_prompt: bool = False,
-    ) -> list[int]:
-        return self.render(
-            messages,
-            tools=tools,
-            add_generation_prompt=add_generation_prompt,
-        ).token_ids
+        return out.rendered(messages)
 
     def parse_response(
         self,
@@ -1021,23 +832,14 @@ class KimiK25Renderer:
             stop.append(self._endoftext)
         return stop
 
-    def bridge_to_next_turn(
+    def _bridge(
         self,
         previous_prompt_ids: list[int],
         previous_completion_ids: list[int],
         new_messages: list[Message],
         *,
         tools: list[ToolSpec] | None = None,
-        previous_multi_modal_data: MultiModalData | None = None,
-        process_multimodal: bool = True,
     ) -> "RenderedTokens | None":
-        if (
-            not previous_prompt_ids
-            or not new_messages
-            or reject_assistant_in_extension(new_messages)
-        ):
-            return None
-
         boundary = scan_reasoning(
             self._tokenizer,
             previous_completion_ids,
@@ -1073,279 +875,124 @@ class KimiK25Renderer:
         if previous_ids is None:
             return None
 
-        # Seed combined-token list with prior turn so placeholder offsets
-        # are absolute in the bridged sequence. Parallel
-        # ``indices``/``sampled``/``content_mask`` are seeded with
-        # ``-1``/``False``/``False`` for the prior portion — the bridge
-        # has no attribution info for ``previous_ids``. Bridge-added
-        # tokens get proper ``msg_idx`` (relative to ``new_messages``)
-        # and uniformly ``False`` ``sampled``: nothing the bridge emits
-        # was model-sampled. ``is_content`` follows the same rules as in
-        # :meth:`render` so consumers can walk the trajectory and read
-        # each step's own body mask.
-        tokens: list[int] = list(previous_ids)
-        indices: list[int] = [-1] * len(previous_ids)
-        sampled: list[bool] = [False] * len(previous_ids)
-        content_mask: list[bool] = [False] * len(previous_ids)
-        new_hashes: dict[str, list[str]] = {}
-        new_placeholders: dict[str, list[PlaceholderRange]] = {}
-        new_items: dict[str, list[dict[str, Any]]] = {}
-
-        def emit_special(
-            token_id: int,
-            msg_idx: int = -1,
-            *,
-            is_sampled: bool = False,
-            is_content: bool = False,
-        ) -> None:
-            tokens.append(token_id)
-            indices.append(msg_idx)
-            sampled.append(is_sampled)
-            content_mask.append(is_content)
-
-        def emit_text(
-            text: str,
-            msg_idx: int = -1,
-            *,
-            is_sampled: bool = False,
-            is_content: bool = False,
-        ) -> None:
-            ids = self._encode(text)
-            tokens.extend(ids)
-            indices.extend([msg_idx] * len(ids))
-            sampled.extend([is_sampled] * len(ids))
-            content_mask.extend([is_content] * len(ids))
-
-        def emit_ids(
-            ids: list[int],
-            msg_idx: int = -1,
-            *,
-            is_sampled: bool = False,
-            is_content: bool = False,
-        ) -> None:
-            tokens.extend(ids)
-            indices.extend([msg_idx] * len(ids))
-            sampled.extend([is_sampled] * len(ids))
-            content_mask.extend([is_content] * len(ids))
-
-        def emit_image(
-            part: dict[str, Any],
-            msg_idx: int = -1,
-            *,
-            is_sampled: bool = False,
-            is_content: bool = False,
-        ) -> None:
-            if process_multimodal:
-                _, out, _num_patches, h = self._process_image(part)
-            else:
-                out = h = None
-            emit_special(self._media_begin, msg_idx)
-            emit_text("image", msg_idx)
-            emit_special(self._media_content, msg_idx)
-            offset = len(tokens)
-            # ``<|media_pad|>`` stands in for caller-provided image data —
-            # mark it as body when the surrounding content is body.
-            emit_special(self._media_pad, msg_idx, is_content=is_content)
-            emit_special(self._media_end, msg_idx)
-            emit_text("\n", msg_idx)
-            if not process_multimodal:
-                return
-            assert out is not None and h is not None
-            new_hashes.setdefault("image", []).append(h)
-            new_placeholders.setdefault("image", []).append(
-                PlaceholderRange(offset=offset, length=1)
-            )
-            new_items.setdefault("image", []).append(
-                {
-                    "pixel_values": out["pixel_values"],
-                    "grid_thws": out["grid_thws"],
-                }
-            )
+        out = TokenStream(self._tokenizer, previous_ids)
 
         # Bridge handles user/system/tool only (reject_assistant_in_extension
         # blocks assistants), so no hist/suffix split needed.
         for i, msg in enumerate(new_messages):
             role = msg.get("role")
             if role == "user":
-                emit_special(self._im_user, i)
+                out.special(self._im_user, i)
             elif role in ("system", "tool"):
-                emit_special(self._im_system, i)
+                out.special(self._im_system, i)
             else:
                 return None
 
             role_name = msg.get("name") or role
-            emit_text(role_name, i)
-            emit_special(self._im_middle, i)
+            out.text(role_name, i)
+            out.special(self._im_middle, i)
 
             if role == "tool":
                 self._render_tool_body(
+                    out,
                     msg,
                     i,
-                    emit_special=emit_special,
-                    emit_text=emit_text,
-                    emit_ids=emit_ids,
-                    emit_image=emit_image,
                 )
-            elif msg.get("content") is not None:
+            else:
                 self._emit_content(
-                    msg.get("content"),
+                    out,
+                    msg["content"],
                     i,
-                    emit_special,
-                    emit_text,
-                    emit_ids,
-                    emit_image=emit_image,
                     is_sampled=False,
                     is_content=True,
                 )
 
-            emit_special(self._im_end, i)
+            out.special(self._im_end, i)
 
         # Generation prompt.
-        emit_special(self._im_assistant, -1)
-        emit_text("assistant", -1)
-        emit_special(self._im_middle, -1)
-        if self.config.thinking:
-            emit_text("<think>", -1)
-        else:
-            emit_text("<think></think>", -1)
+        out.ids(self._generation_prompt_ids())
 
-        # Merge prev mm_data (earlier-turn images) with the new turn's items.
-        # Copy the per-modality lists (not just the outer dict) so appending
-        # below never mutates the caller's previous_multi_modal_data.
-        merged_hashes: dict[str, list[str]] = (
-            {k: list(v) for k, v in previous_multi_modal_data.mm_hashes.items()}
-            if process_multimodal and previous_multi_modal_data
-            else {}
-        )
-        merged_placeholders: dict[str, list[PlaceholderRange]] = (
-            {k: list(v) for k, v in previous_multi_modal_data.mm_placeholders.items()}
-            if process_multimodal and previous_multi_modal_data
-            else {}
-        )
-        merged_items: dict[str, list[dict[str, Any]]] = (
-            {k: list(v) for k, v in previous_multi_modal_data.mm_items.items()}
-            if process_multimodal and previous_multi_modal_data
-            else {}
-        )
-        for modality, vals in new_hashes.items():
-            merged_hashes.setdefault(modality, []).extend(vals)
-        for modality, vals in new_placeholders.items():
-            merged_placeholders.setdefault(modality, []).extend(vals)
-        for modality, vals in new_items.items():
-            merged_items.setdefault(modality, []).extend(vals)
-
-        bridge_roles = [m.get("role") or "" for m in new_messages]
-        bridge_tool_names = extract_message_tool_names(new_messages)
-        if not (merged_hashes or merged_placeholders or merged_items):
-            return RenderedTokens(
-                token_ids=tokens,
-                message_indices=indices,
-                sampled_mask=sampled,
-                is_content=_content_mask_or_empty(self._tokenizer, content_mask),
-                message_roles=bridge_roles,
-                message_tool_names=bridge_tool_names,
-            )
-
-        mm_data = MultiModalData(
-            mm_hashes=merged_hashes,
-            mm_placeholders=merged_placeholders,
-            mm_items=merged_items,
-        )
-        return RenderedTokens(
-            token_ids=tokens,
-            message_indices=indices,
-            sampled_mask=sampled,
-            is_content=_content_mask_or_empty(self._tokenizer, content_mask),
-            message_roles=bridge_roles,
-            message_tool_names=bridge_tool_names,
-            multi_modal_data=mm_data,
-        )
+        return out.rendered(new_messages)
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
+    def _emit_image(
+        self,
+        out: TokenStream,
+        part: dict[str, Any],
+        msg_idx: int = -1,
+        *,
+        is_sampled: bool = False,
+        is_content: bool = False,
+    ) -> None:
+        """Emit ``<|media_begin|>image<|media_content|><|media_pad|><|media_end|>\\n``.
+
+        The newline is part of the template, whatever follows.
+        """
+        out.special(self._media_begin, msg_idx, is_sampled=is_sampled)
+        out.text("image", msg_idx, is_sampled=is_sampled)
+        out.special(self._media_content, msg_idx, is_sampled=is_sampled)
+        out.special(
+            self._media_pad, msg_idx, is_sampled=is_sampled, is_content=is_content
+        )
+        out.add_media("image", part)
+        out.special(self._media_end, msg_idx, is_sampled=is_sampled)
+        out.text("\n", msg_idx, is_sampled=is_sampled)
+
     def _emit_content(
         self,
+        out: TokenStream,
         content: Any,
         msg_idx: int,
-        emit_special,
-        emit_text,
-        emit_ids,
         *,
-        emit_image=None,
         is_sampled: bool,
         is_content: bool = True,
+        prefix: str = "",
     ) -> None:
-        """Emit message content, handling strings, multipart lists, and (when
-        ``emit_image`` is supplied) image parts.
+        """Emit message content with its images.
 
-        The image-emission callback is opt-in so non-multimodal callers
-        (assistant body rewriting, etc.) don't need to know about it. User
-        / tool message branches in ``render()`` and ``bridge_to_next_turn``
-        pass it in to thread image patches into the accumulator state.
+        Text is tokenized in one pass, as in the template, together with
+        ``prefix``: template text that comes right before the content.
 
-        Note: each image emits its own trailing ``\\n`` after
-        ``<|media_end|>`` (see ``emit_image`` closure in ``render`` /
-        ``bridge_to_next_turn``), so consecutive images naturally
-        produce the template's ``...<|media_end|>\\n<|media_begin|>...``
-        pattern without an inter-image separator here.
-
-        ``is_content`` propagates to text emits and to the
-        ``<|media_pad|>`` body token of each image; the surrounding
-        media wrap tokens are always scaffold (handled by ``emit_image``).
+        ``is_content`` is for the text and the ``<|media_pad|>`` of each image. The
+        tokens around that are scaffold.
         """
-        if content is None:
-            return
-        if isinstance(content, str):
-            emit_text(content, msg_idx, is_sampled=is_sampled, is_content=is_content)
-            return
-        if isinstance(content, list):
-            for part in content:
-                if not isinstance(part, dict):
-                    continue
-                ptype = part.get("type")
-                is_image = _is_image_part(part)
-                is_video = _is_video_part(part)
-                if is_image:
-                    if emit_image is None:
-                        # Silently drop — caller didn't opt into multimodal.
-                        continue
-                    emit_image(
-                        part, msg_idx, is_sampled=is_sampled, is_content=is_content
-                    )
-                    continue
-                if is_video:
-                    raise NotImplementedError(
-                        "Video parts are not yet supported by KimiK25Renderer."
-                    )
-                if ptype == "text":
-                    emit_text(
-                        part.get("text", ""),
-                        msg_idx,
-                        is_sampled=is_sampled,
-                        is_content=is_content,
-                    )
-                elif ptype == "thinking":
-                    # Thinking parts in non-assistant roles are rendered as text
-                    thinking = part.get("thinking", "")
-                    if thinking:
-                        emit_text(
-                            f"<think>{thinking}</think>",
-                            msg_idx,
-                            is_sampled=is_sampled,
-                            is_content=is_content,
-                        )
-                # Other part types are silently skipped
+        segments = [(prefix, False)]
+
+        def flush() -> None:
+            out.segments(segments, msg_idx, is_sampled=is_sampled)
+            segments.clear()
+
+        if not isinstance(content, list):
+            content = [{"type": "text", "text": text_of(content)}]
+        for part in content:
+            if is_image_part(part):
+                flush()
+                self._emit_image(
+                    out, part, msg_idx, is_sampled=is_sampled, is_content=is_content
+                )
+            else:
+                segments.append((part["text"], is_content))
+        flush()
+
+    def _generation_prompt_ids(self) -> list[int]:
+        think = "<think>" if self.config.thinking else "<think></think>"
+        return [
+            self._im_assistant,
+            *self._encode("assistant"),
+            self._im_middle,
+            *self._encode(think),
+        ]
 
     def _render_assistant_body(
         self,
+        out: TokenStream,
         msg: Message,
         msg_idx: int,
         *,
         is_suffix: bool,
-        emit_special,
-        emit_text,
     ) -> None:
         """Emit assistant body (after the role tag): ``<think>...</think>`` +
         content + optional tool_calls section. No ``<|im_end|>``; caller emits
@@ -1353,44 +1000,17 @@ class KimiK25Renderer:
 
         ``is_suffix`` mirrors the template's hist/suffix split — historical
         assistants strip ``reasoning_content`` (template emits literal
-        ``<think></think>``), suffix assistants preserve it.
+        ``<think></think>``), suffix assistants preserve it unless ``thinking``
+        is off.
         """
-        content = msg.get("content")
-        reasoning_content: str = ""
-
-        # Extract reasoning from structured content parts or inline <think> tags
-        if isinstance(msg.get("reasoning_content"), str):
-            reasoning_content = msg["reasoning_content"]
-            if isinstance(content, list):
-                text_content = "".join(
-                    p.get("text", "")
-                    for p in content
-                    if isinstance(p, dict) and p.get("type") == "text"
-                )
-            else:
-                text_content = content or ""
-        elif isinstance(content, list):
-            thinking_parts = [
-                p.get("thinking", "")
-                for p in content
-                if isinstance(p, dict) and p.get("type") == "thinking"
-            ]
-            text_parts = [
-                p.get("text", "")
-                for p in content
-                if isinstance(p, dict) and p.get("type") == "text"
-            ]
-            reasoning_content = "".join(thinking_parts)
-            text_content = "".join(text_parts)
-        elif isinstance(content, str) and "</think>" in content:
-            before, _, after = content.partition("</think>")
-            if "<think>" in before:
+        text_content = text_of(msg["content"])
+        reasoning_content = message_reasoning(msg)
+        if not isinstance(reasoning_content, str):
+            reasoning_content = ""
+            if "</think>" in text_content:
+                before, _, after = text_content.partition("</think>")
                 reasoning_content = before.split("<think>", 1)[-1]
-            else:
-                reasoning_content = before
-            text_content = after.lstrip("\n")
-        else:
-            text_content = content or ""
+                text_content = after.lstrip("\n")
 
         # Assistant body is model-sampled content: ``<think>...</think>``
         # block, text content, and any tool_calls section all live in
@@ -1398,59 +1018,54 @@ class KimiK25Renderer:
         # ``render`` (also is_sampled=True; it's the model's stop
         # signal). On assistant tokens ``is_content == sampled_mask`` by
         # construction.
-        if is_suffix:
-            emit_text(
+        if is_suffix and self.config.thinking:
+            out.text(
                 f"<think>{reasoning_content}</think>",
                 msg_idx,
                 is_sampled=True,
                 is_content=True,
             )
         else:
-            emit_text("<think></think>", msg_idx, is_sampled=True, is_content=True)
-        emit_text(text_content, msg_idx, is_sampled=True, is_content=True)
+            out.text("<think></think>", msg_idx, is_sampled=True, is_content=True)
+        out.text(text_content, msg_idx, is_sampled=True, is_content=True)
 
         tool_calls = msg.get("tool_calls") or []
         if tool_calls:
-            emit_special(
+            out.special(
                 self._tool_calls_section_begin,
                 msg_idx,
                 is_sampled=True,
                 is_content=True,
             )
             for tc in tool_calls:
-                func = tc.get("function") or tc
-                arguments = func.get("arguments", {})
-                args_str = (
-                    json.dumps(arguments, ensure_ascii=False)
-                    if not isinstance(arguments, str)
-                    else arguments
-                )
+                _, arguments = name_and_arguments(tc)
+                args_str = json.dumps(arguments, ensure_ascii=False)
                 # Template emits ``tool_call['id']`` verbatim — empty when
                 # missing. Round-trip requires caller to pass id in
                 # ``functions.{name}:{idx}`` form (Kimi's parser recovers
                 # the function name from that field).
                 tool_id = tc.get("id") or ""
-                emit_special(
+                out.special(
                     self._tool_call_begin,
                     msg_idx,
                     is_sampled=True,
                     is_content=True,
                 )
-                emit_text(tool_id, msg_idx, is_sampled=True, is_content=True)
-                emit_special(
+                out.text(tool_id, msg_idx, is_sampled=True, is_content=True)
+                out.special(
                     self._tool_call_argument_begin,
                     msg_idx,
                     is_sampled=True,
                     is_content=True,
                 )
-                emit_text(args_str, msg_idx, is_sampled=True, is_content=True)
-                emit_special(
+                out.text(args_str, msg_idx, is_sampled=True, is_content=True)
+                out.special(
                     self._tool_call_end,
                     msg_idx,
                     is_sampled=True,
                     is_content=True,
                 )
-            emit_special(
+            out.special(
                 self._tool_calls_section_end,
                 msg_idx,
                 is_sampled=True,
@@ -1459,13 +1074,9 @@ class KimiK25Renderer:
 
     def _render_tool_body(
         self,
+        out: TokenStream,
         msg: Message,
         msg_idx: int,
-        *,
-        emit_special,
-        emit_text,
-        emit_ids,
-        emit_image=None,
     ) -> None:
         """Emit tool-result body (after the role tag): ``## Return of {id}\\n``
         + content. No ``<|im_end|>``; caller emits that.
@@ -1473,11 +1084,6 @@ class KimiK25Renderer:
         The K2.5 template emits the ``## Return of …`` header unconditionally
         — when ``tool_call_id`` is missing the interpolation yields empty
         string and you get ``## Return of \\n``. We mirror that.
-
-        ``emit_image`` is threaded through to ``_emit_content`` so image parts
-        inside ``content`` lists (browser-agent screenshots, etc.) render as
-        ``<|media_begin|>image<|media_content|><|media_pad|><|media_end|>``
-        inline. Without it those parts are silently dropped.
         """
         # Tool messages are conversation-history injected by the runtime
         # between assistant turns — the model never samples any of these
@@ -1485,21 +1091,11 @@ class KimiK25Renderer:
         # of …\n`` header is template-synthesised scaffold; the
         # ``content`` body bytes get ``is_content=True``.
         tool_call_id = msg.get("tool_call_id") or ""
-        emit_text(
-            f"## Return of {tool_call_id}\n",
+        self._emit_content(
+            out,
+            msg.get("content"),
             msg_idx,
             is_sampled=False,
-            is_content=False,
+            is_content=True,
+            prefix=f"## Return of {tool_call_id}\n",
         )
-        content = msg.get("content")
-        if content is not None:
-            self._emit_content(
-                content,
-                msg_idx,
-                emit_special,
-                emit_text,
-                emit_ids,
-                emit_image=emit_image,
-                is_sampled=False,
-                is_content=True,
-            )

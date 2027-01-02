@@ -144,11 +144,16 @@ def test_a_placeholder_in_another_message_is_text():
         {"role": "assistant", "content": "<image>"},
         {"role": "user", "content": [_image("a.png")]},
         {"role": "user", "content": "<image>"},
+        {"role": "assistant", "content": [_image("b.png")]},
     ]
-    rendered = Nemotron35Renderer(_Tokenizer()).render(messages)
-    assert rendered.token_ids.count(18) == 3
-    [media] = rendered.media
-    assert rendered.message_indices[media.offset] == 2
+    renderer = Nemotron35Renderer(_Tokenizer())
+    rendered = renderer.render(messages)
+    assert [rendered.message_indices[m.offset] for m in rendered.media] == [2, 4]
+    markers = [i for i, token in enumerate(rendered.token_ids) if token == 18]
+    assert [rendered.sampled_mask[i] for i in markers] == [True, False, False, False]
+    assert [rendered.is_content[i] for i in markers] == [True, True, True, False]
+    sample = build_training_sample(renderer, messages)
+    assert [sample.loss_mask[m.offset] for m in sample.media] == [False, False]
 
 
 def test_training_sample_has_the_tags_around_an_image():

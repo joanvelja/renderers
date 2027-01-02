@@ -1599,6 +1599,8 @@ def _write_out_media(
 
     Goes by the recorded positions: text can contain the same tokens.
     """
+    if not media:
+        return RenderedTrainingSample(token_ids=token_ids, loss_mask=loss_mask)
     media_tokens: Mapping[str, MediaTokens] = getattr(renderer, "media_tokens", {})
     ids: list[int] = []
     mask: list[bool] = []

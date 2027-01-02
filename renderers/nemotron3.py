@@ -797,6 +797,11 @@ class Nemotron35Renderer(Nemotron3Renderer):
             index = rendered.message_indices[offset]
             if token == self._image and index in images:
                 offsets[index].append(offset)
+                # Flattening the parts into text marked assistant images as sampled.
+                if messages[index]["role"] == "assistant":
+                    rendered.sampled_mask[offset] = False
+                    if rendered.is_content:
+                        rendered.is_content[offset] = False
         if any(len(offsets[i]) != len(parts) for i, parts in images.items()):
             raise ValueError(
                 "Nemotron image content must contain one <image> placeholder per image."

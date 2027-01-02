@@ -1,15 +1,17 @@
 """Gemma 4: several thoughts in one turn, text next to tool calls, and when to bridge."""
 
+from itertools import pairwise
+
 import pytest
 
-from renderers import create_renderer, render_order
+from renderers import Message, create_renderer, render_order
 from renderers.configs import Gemma4RendererConfig
 from tests.model_assets import load_test_tokenizer, official_tokenizer
 
 pytestmark = pytest.mark.model
 
 LABEL = "<|channel>thought\n"
-USER = {"role": "user", "content": "Weather?"}
+USER: Message = {"role": "user", "content": "Weather?"}
 
 
 @pytest.fixture(scope="module")
@@ -86,14 +88,40 @@ def test_results_without_a_call_are_refused(renderer, answer):
         renderer.render_ids([*answer, {"role": "tool", "content": "orphan"}])
 
 
-def test_no_order_if_results_split_a_message(renderer):
-    call = {"id": "a", "function": {"name": "weather", "arguments": {}}}
-    message = _assistant(tool_calls=[call])
-    result = {"role": "tool", "tool_call_id": "a", "content": "sunny"}
-    assert render_order(renderer, [USER, message, result]) == [0, 1, 2]
-    assert render_order(renderer, [USER, message, result, USER]) is None
-    message = _assistant("Let me check.", tool_calls=[call])
-    assert render_order(renderer, [USER, message, result]) == [0, 1, 2]
+@pytest.mark.parametrize("thinking", [False, True])
+def test_question_after_results_keeps_message_spans_in_order(tokenizer, thinking):
+    renderer = create_renderer(
+        tokenizer, Gemma4RendererConfig(enable_thinking=thinking)
+    )
+    message, results = _step(0, 2, thinking)
+    messages = [USER, message, *results, USER]
+    rendered = renderer.render(messages, add_generation_prompt=True)
+    spans = [span for span in rendered.message_token_spans() if span is not None]
+    assert len(spans) == len(messages)
+    assert all(left[1] <= right[0] for left, right in pairwise(spans))
+    assert render_order(renderer, messages) == list(range(len(messages)))
+    # The model stopped at the first response opener. The template closes the turn.
+    assert tokenizer.decode([rendered.token_ids[spans[1][1] - 1]]) == "<|tool_response>"
+    gap = slice(spans[-2][1], spans[-1][0])
+    assert tokenizer.decode(rendered.token_ids[gap]) == "<turn|>\n"
+    assert not any(rendered.sampled_mask[gap])
+    assert not any(rendered.is_content[gap])
+
+
+@pytest.mark.parametrize("thinking", [False, True])
+def test_tool_text_cannot_open_an_assistant_thought(tokenizer, thinking):
+    renderer = create_renderer(
+        tokenizer, Gemma4RendererConfig(enable_thinking=thinking)
+    )
+    message, results = _step(0, 1, thinking)
+    results[0]["content"] = "Example delimiter: " + LABEL
+    prompt = renderer.render_ids([USER, message, *results], add_generation_prompt=True)
+    text = ("Easy.<channel|>" if thinking else "") + "Sunny.<turn|>"
+    ids = tokenizer.encode(text, add_special_tokens=False)
+    parsed = renderer.parse_response(ids, prompt_ids=prompt)
+    assert parsed.content == "Sunny."
+    assert parsed.reasoning_content == ("Easy." if thinking else None)
+    assert parsed.reasoning_complete
 
 
 def _step(index, calls, thinking):

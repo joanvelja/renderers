@@ -25,10 +25,7 @@ tokens that were already sampled (discussion 115 of ``gemma-4-31B-it``).
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from itertools import pairwise
 from typing import Any
-
-from renderers.reasoning import prompt_ends_in_reasoning
 
 from renderers.base import (
     MediaTokens,
@@ -41,15 +38,15 @@ from renderers.base import (
     ToolSpec,
     load_json,
     message_reasoning,
+    name_and_arguments,
     resolve_thinking_retention,
     should_rerender_for_thinking_retention,
     trim_to_turn_close,
     unmark_prefill,
-    name_and_arguments,
 )
-
 from renderers.configs import Gemma4RendererConfig
 from renderers.media import is_image_part, text_of
+from renderers.reasoning import prompt_ends_in_reasoning
 from renderers.stream import BufferedTokenStream, TokenRenderer
 
 _ESCAPE = '<|"|>'
@@ -516,18 +513,8 @@ class Gemma4Renderer(TokenRenderer):
                 assistant_body=assistant_body,
             )
 
-    def render_order(self, messages: list[Message]) -> list[int] | None:
+    def render_order(self, messages: list[Message]) -> list[int]:
         """See :func:`renderers.render_order`."""
-        # Tool results come between the calls of a message and the end of its turn,
-        # unless the turn stays open or the next assistant message continues it.
-        for i, (message, following) in enumerate(pairwise(messages)):
-            if message.get("tool_calls") and following.get("role") == "tool":
-                later = (m.get("role") for m in messages[i + 1 :])
-                next_role = next(
-                    (role for role in later if role != "tool"), "assistant"
-                )
-                if next_role != "assistant":
-                    return None
         return list(range(len(messages)))
 
     def _render_messages(
@@ -575,7 +562,7 @@ class Gemma4Renderer(TokenRenderer):
             em.special(self._turn_end)
             em.text("\n")
 
-        loop_indices = list(range(loop_start, len(messages)))
+        loop_indices = range(loop_start, len(messages))
         last_user_pos = -1
         for pos, msg_idx in enumerate(loop_indices):
             if messages[msg_idx].get("role") == "user":
@@ -749,10 +736,16 @@ class Gemma4Renderer(TokenRenderer):
                 and not has_content
                 and next_non_tool_role is None
             ):
+                # After separate tool results the model has already stopped at
+                # <|tool_response>. The template closes the turn before a new user.
+                separate_results = rendered_tool_response and not legacy_responses
+                if separate_results:
+                    em.set_msg_idx(-1)
+                sampled_close = is_assistant and not separate_results
                 em.special(
                     self._turn_end,
-                    is_sampled=is_assistant,
-                    is_content=is_assistant,
+                    is_sampled=sampled_close,
+                    is_content=sampled_close,
                 )
                 em.text("\n")
 
@@ -856,21 +849,29 @@ class Gemma4Renderer(TokenRenderer):
         a tool response, is taken for content.
         """
         stop_ids = set(self.get_stop_token_ids())
-        end = next((i for i, t in enumerate(token_ids) if t in stop_ids), None)
-        ids = list(token_ids[:end])
-
+        # A thought that closes later has only quoted a call. Find its last
+        # possible closer once, even when the opener repeats.
+        last_channel_end = -1
+        end = len(token_ids)
+        for i, token in enumerate(token_ids):
+            if token in stop_ids:
+                end = i
+                break
+            if token == self._channel_end:
+                last_channel_end = i
         prefix = [self._turn_start, *self._model_prefix]
-        base_offset = 0
-        if ids[: len(prefix)] == prefix:
-            ids = ids[len(prefix) :]
-            base_offset = len(prefix)
+        base_offset = len(prefix) if token_ids[: len(prefix)] == prefix else 0
+        ids = token_ids[base_offset:end]
+        last_channel_end -= base_offset
 
         thinking = continues_thought = prompt_ends_in_reasoning(
             self._tokenizer,
             prompt_ids,
             open_marker="<|channel>thought",
             close_marker="<channel|>",
-            stop_ids=stop_ids,
+            # A tool may quote a thought opener. Only the prefill after its
+            # result can start reasoning in this completion.
+            stop_ids=stop_ids | {self._tool_response_end},
             initial_only=False,
         )
         thoughts: list[list[int]] = [[]] if continues_thought else []
@@ -886,18 +887,19 @@ class Gemma4Renderer(TokenRenderer):
             elif token == self._channel_end:
                 thinking = False
             elif token == self._tool_call_start and not (
-                # A thought that is closed later has only quoted this call.
-                thinking and self._channel_end in ids[cursor:]
+                thinking and cursor <= last_channel_end
             ):
                 thinking = False
-                closed = self._tool_call_end in ids[cursor:]
-                call_end = ids.index(self._tool_call_end, cursor) if closed else None
+                try:
+                    call_end = ids.index(self._tool_call_end, cursor)
+                except ValueError:
+                    call_end = None
                 raw = self._decode(ids[cursor:call_end]).strip()
                 cursor = len(ids) if call_end is None else call_end + 1
                 span = (base_offset + start, base_offset + cursor)
                 tool_calls.append(
                     self._parse_tool_call(raw, span, tools)
-                    if closed
+                    if call_end is not None
                     else ParsedToolCall(
                         raw=raw,
                         token_span=span,
